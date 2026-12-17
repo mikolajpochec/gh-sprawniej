@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import { allow, type Pass } from '../rules.ts'
 import { CODE_LASTS, EXPIRES, Pairings } from '../pairings.ts'
 import { fileStore } from '../store.ts'
-import { opened, opener, tidyOpened } from '../open.ts'
 import { CONNECTOR_HEADER, helloMac, OLDEST_PAGE, PROTOCOL, PROTOCOL_HEADER, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
 import { connector, type Gh } from '../server.ts'
 import { fakeWorldEachTest, APP, SHA, fake, github, local, pairings, mem, seen, paired, world, restart, hello, bootOf, sealedTo, call, ana, refusedAs, writes, memory } from './harness.ts'
@@ -638,38 +637,13 @@ s.lock!(() => {
   })
 })
 
-describe('opening the connect link', () => {
-  const url = 'https://mikolajpochec.github.io/sprawniej/#/connect/47615/SECRETCODE_x-1'
-  test('the link never goes into a program’s arguments', () => {
-    for (const platform of ['darwin', 'win32', 'linux']) {
-      const o = opener(platform, url, '/tmp/sprawniej-open-x')
-      expect([platform, o.args.join(' ')]).not.toEqual([platform, expect.stringContaining('SECRETCODE')])
-      expect(o.cmd).not.toContain('SECRETCODE')
-      expect((o.input ?? '') + (o.file?.html ?? '')).toContain('SECRETCODE_x-1')
-    }
-  })
-
-  test('the page it opened on Linux is gone when the connector stops', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'sprawniej-open-test-'))
-    writeFileSync(join(dir, 'connect.html'), 'x')
-    opened.add(dir)
-    tidyOpened()
-    expect(existsSync(dir)).toBe(false)
-    expect(opened.size).toBe(0)
-  })
-
-  test('on Linux it opens a page only the person can read, which moves on to the link', () => {
-    const o = opener('linux', url, '/tmp/sprawniej-open-x')
-    expect(o.file?.path.startsWith('/tmp/sprawniej-open-x/')).toBe(true)
-    expect(o.args).toEqual([o.file!.path])
-  })
-
-  test('quotes in an address can’t break out', () => {
-    const odd = 'http://localhost:5173/a"b\'c\\d#/connect/47615/x'
-    expect(opener('darwin', odd, '/t').input).toBe('open location "http://localhost:5173/a\\"b\'c\\\\d#/connect/47615/x"')
-    // PowerShell reading its input skips a last line with no line end
-    expect(opener('win32', odd, '/t').input).toBe("Start-Process 'http://localhost:5173/a\"b''c\\d#/connect/47615/x'\n")
-    expect(opener('linux', odd, '/t').file?.html).not.toContain('a"b')
+describe('the connect link', () => {
+  test('is only shown, never opened: the browser it would open may not be the one Sprawniej is in', () => {
+    const root = join(import.meta.dir, '..')
+    const sources = readdirSync(root).filter((f) => f.endsWith('.ts') || f === 'gh-sprawniej')
+    expect(sources).toContain('main.ts')
+    const opening = sources.filter((f) => /osascript|xdg-open|Start-Process|open location|['"]\.\/open\.ts['"]/.test(readFileSync(join(root, f), 'utf8')))
+    expect(opening).toEqual([])
   })
 })
 

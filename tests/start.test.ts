@@ -388,6 +388,15 @@ describe('starting it', () => {
     expect(run.exitCode).toBe(1)
   })
 
+  test('the help no longer offers --no-open, as the link is never opened, but --no-open is still accepted', () => {
+    const help = start(['--help'])
+    expect(help.exitCode).toBe(0)
+    expect(help.stdout.toString()).toContain('--port')
+    expect(help.stdout.toString()).not.toContain('open')
+    // the start helper passes --no-open: an unknown option would end it before gh is even asked
+    expect(start([]).stderr.toString()).not.toMatch(/unknown|unexpected/i)
+  })
+
   test('says so when the GitHub CLI isn’t installed, apart from when it is signed out', () => {
     // a PATH with no gh on it (computers that build this, like GitHub's runners, often have one in /usr/bin)
     const nothing = join(root, 'no-programs')

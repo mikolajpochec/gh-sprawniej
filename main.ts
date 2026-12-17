@@ -12,7 +12,6 @@ import { findProgram } from './find.ts'
 import { linkAtStart, stopCommand } from './flow.ts'
 import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
-import { openLink, tidyOpened } from './open.ts'
 import { Pairings } from './pairings.ts'
 import { CONNECTOR_HEADER, DEFAULT_PORT as PORT, showShortCode } from './protocol.ts'
 import { connector } from './server.ts'
@@ -33,12 +32,11 @@ const help = (c = out) => `${c.bold('Sprawniej connector')} ${c.dim('· use Spra
 
   ${c.cyan('gh sprawniej')}           connect a browser (starting the connector in the background first if it doesn't run)
   ${c.cyan('gh sprawniej stop')}      stop the connector running in the background
-  ${c.cyan('gh sprawniej setup')}     choose whether it starts by itself when you log in, and more
+  ${c.cyan('gh sprawniej setup')}     choose whether it starts by itself when you log in
   ${c.cyan('gh sprawniej forget')}    disconnect every browser
 
   ${c.cyan('--app')} <address>        another address of Sprawniej ${c.dim(`(default ${APP})`)}
   ${c.cyan('--port')} <number>        another port, for Sprawniej's development server only ${c.dim(`(default ${PORT})`)}
-  ${c.cyan('--no-open')}              only show the link, don't open the browser
 
 ${c.dim('To remove it, run “gh sprawniej setup”, answer no to starting by itself, run “gh sprawniej stop”, then “gh extension remove sprawniej”.')}
 `
@@ -58,6 +56,7 @@ function options() {
   try {
     return parseArgs({
       allowPositionals: true,
+      // `--no-open` is still taken, from when the connector opened the link itself, so older commands keep working
       options: { app: { type: 'string', default: APP }, port: { type: 'string', default: String(PORT) }, open: { type: 'boolean', default: true }, help: { type: 'boolean', short: 'h' } },
       allowNegative: true,
     })
@@ -265,8 +264,7 @@ function serve(onPair: (login: string) => void): boolean {
   })
   return true
 }
-// the page opened on Linux goes with the connector
-process.on('exit', tidyOpened)
+
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => process.exit(0))
 
 if (command === 'serve') {
@@ -278,7 +276,6 @@ if (command === 'serve') {
   let settings = readSettings()
   // the first time in a terminal: the few questions (a development run says the address starting at login would use)
   if (canAsk && settings === null) settings = await runSetup()
-  const open = values.open && settings?.open !== false
 
   const login = await gh
     .login()
@@ -295,7 +292,6 @@ if (command === 'serve') {
     // the app looks for a typed code only on the connector's own port
     const typed = port === PORT ? `\n  ${out.dim('or type')}  ${out.bold(out.cyan(showShortCode(short)))}  ${out.dim('where Sprawniej asks for a code')}` : ''
     console.log(`\n  Connect a browser as ${out.bold(`@${login}`)}. ${out.dim('It works once, for 10 minutes.')}\n\n  ${out.dim('open   ')}  ${out.cyan(link.href)}${typed}\n`)
-    if (open) openLink(link.href)
     return code
   }
 

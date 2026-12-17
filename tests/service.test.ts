@@ -151,41 +151,41 @@ function computer(answers: string[], o: { installed?: boolean; fail?: boolean; l
 const p: Plan = plan('darwin', spec, { uid: 501, configHome: '/Users/ana/.config' })!
 
 describe('the setup questions', () => {
-  test('the first time, Enter everywhere: starts at login, opens the browser by itself', async () => {
-    const c = computer(['', ''])
+  test('the first time, Enter: starts at login; the only question, as the browser is never opened by itself', async () => {
+    const c = computer([''])
     const s = await setup(p, {}, c.io)
-    expect(s).toEqual({ atLogin: true, open: true })
+    expect(s).toEqual({ atLogin: true })
     expect(c.saved()).toEqual(s)
     expect(c.files.get(p.file)).toBe(p.contents)
     // stopped first in case an older one runs, then started
     expect(c.ran).toEqual([...p.stop, ...p.start])
-    expect(c.asked).toHaveLength(2)
+    expect(c.asked).toEqual(['Start the connector when you log in?'])
     expect(c.said.join('\n')).toContain('gh sprawniej setup')
   })
 
   test('no to starting at login takes it away again', async () => {
-    const c = computer(['n', 'y'], { installed: true })
+    const c = computer(['n'], { installed: true })
     c.files.set(p.file, p.contents)
-    const s = await setup(p, { atLogin: true, open: true }, c.io)
+    const s = await setup(p, { atLogin: true }, c.io)
     expect(s.atLogin).toBe(false)
     expect(c.files.has(p.file)).toBe(false)
     expect(c.ran).toEqual([...p.stop, ...p.tidy])
   })
 
   test('no, when it was never on, touches nothing', async () => {
-    const c = computer(['n', 'n'])
-    expect(await setup(p, {}, c.io)).toEqual({ atLogin: false, open: false })
+    const c = computer(['n'])
+    expect(await setup(p, {}, c.io)).toEqual({ atLogin: false })
     expect(c.ran).toEqual([])
     expect(c.files.size).toBe(0)
   })
 
-  test('the answers before are the defaults', async () => {
-    const c = computer(['', ''], { installed: false })
-    expect(await setup(p, { atLogin: false, open: false }, c.io)).toEqual({ atLogin: false, open: false })
+  test('the answer before is the default, and what an older version saved about opening the browser is dropped', async () => {
+    const c = computer([''], { installed: false })
+    expect(await setup(p, { atLogin: false, open: true } as Partial<Settings>, c.io)).toEqual({ atLogin: false })
   })
 
   test('if the computer won’t start it, it says so and leaves nothing behind', async () => {
-    const c = computer(['', ''], { fail: true })
+    const c = computer([''], { fail: true })
     const s = await setup(p, {}, c.io)
     expect(s.atLogin).toBe(false)
     expect(c.files.has(p.file)).toBe(false)
@@ -194,57 +194,57 @@ describe('the setup questions', () => {
 
   test('on Linux, a service that won’t start is turned off and forgotten again, not only its file removed', async () => {
     const linux = plan('linux', spec, { uid: 1000, configHome: '/home/ana/.config' })!
-    const c = computer(['', ''], { fail: true })
+    const c = computer([''], { fail: true })
     expect((await setup(linux, {}, c.io)).atLogin).toBe(false)
     expect(c.files.has(linux.file)).toBe(false)
     expect(c.ran.slice(-2)).toEqual([...linux.stop, ...linux.tidy])
   })
 
   test('a folder it can’t write to (as on some managed computers) is said, and the answers are still kept', async () => {
-    const c = computer(['', ''], { locked: true })
+    const c = computer([''], { locked: true })
     const s = await setup(p, {}, c.io)
-    expect(s).toEqual({ atLogin: false, open: true })
+    expect(s).toEqual({ atLogin: false })
     expect(c.saved()).toEqual(s)
     expect(c.said.join('\n')).toMatch(/couldn’t/)
   })
 
-  test('where starting at login isn’t offered, only the other question is asked', async () => {
-    const c = computer([''])
-    expect(await setup(null, {}, c.io)).toEqual({ atLogin: false, open: true })
-    expect(c.asked).toHaveLength(1)
+  test('where starting at login isn’t offered, nothing is asked', async () => {
+    const c = computer([])
+    expect(await setup(null, {}, c.io)).toEqual({ atLogin: false })
+    expect(c.asked).toHaveLength(0)
     expect(c.said.join('\n')).toContain('isn’t offered')
   })
 })
 
 describe('how the setup reads', () => {
   test('each question fits on one row of a narrow terminal, with the details as a hint under it', async () => {
-    const c = computer(['', ''])
+    const c = computer([''])
     await setup(p, {}, c.io)
     for (const q of c.asked) expect(`? ${q} (Y/n) `.length).toBeLessThanOrEqual(80)
     expect(c.hints.every((h) => !!h)).toBe(true)
   })
   test('it starts: marked as done', async () => {
-    const c = computer(['', ''])
+    const c = computer([''])
     await setup(p, {}, c.io)
     expect(c.kinds[c.said.findIndex((l) => /runs now/.test(l))]).toBe('ok')
   })
   test('the computer won’t start it: marked as a warning', async () => {
-    const c = computer(['', ''], { fail: true })
+    const c = computer([''], { fail: true })
     await setup(p, {}, c.io)
     expect(c.kinds[c.said.findIndex((l) => /couldn’t/.test(l))]).toBe('warn')
   })
   test('taken away: marked as done', async () => {
-    const c = computer(['n', ''], { installed: true })
+    const c = computer(['n'], { installed: true })
     await setup(p, { atLogin: true }, c.io)
     expect(c.kinds[c.said.findIndex((l) => /no longer/.test(l))]).toBe('ok')
   })
   test('a run for another address of Sprawniej says which one starting at login will use', async () => {
-    const c = computer(['', ''])
+    const c = computer([''])
     await setup(p, {}, c.io, { app: 'http://localhost:5173/' })
     expect(c.hints[0]).toContain('http://localhost:5173/')
   })
   test('the published one isn’t named', async () => {
-    const c = computer(['', ''])
+    const c = computer([''])
     await setup(p, {}, c.io)
     expect(c.hints[0]).not.toContain('http')
   })

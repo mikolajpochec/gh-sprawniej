@@ -1,12 +1,10 @@
-/** `gh sprawniej setup`, and the first `gh sprawniej` in a terminal: a few questions, each with a default. */
+/** `gh sprawniej setup`, and the first `gh sprawniej` in a terminal: whether it starts at login, with a default. */
 import type { Plan } from './service.ts'
 import type { Kind } from './style.ts'
 
 export interface Settings {
   /** start the connector whenever the person logs in */
   atLogin: boolean
-  /** open the browser by itself when a link is made */
-  open: boolean
 }
 
 export interface SetupIO {
@@ -24,10 +22,10 @@ export interface SetupIO {
 
 /** `app`: started for another address of Sprawniej (a development run), which starting at login then uses too */
 export async function setup(plan: Plan | null, now: Partial<Settings>, io: SetupIO, o: { app?: string } = {}): Promise<Settings> {
-  io.say('Enter picks the answer in capitals. Change them any time with “gh sprawniej setup”.\n')
   let atLogin = false
   if (!plan) io.say('Starting by itself at login isn’t offered on this system yet. Run “gh sprawniej” when you use Sprawniej.', 'info')
   else {
+    io.say('Enter picks the answer in capitals. Change it any time with “gh sprawniej setup”.\n')
     const hint = o.app ? `It will connect to ${o.app}, as this run does.` : 'Otherwise run “gh sprawniej” again after you restart your computer.'
     const want = await io.ask('Start the connector when you log in?', now.atLogin ?? true, hint)
     if (want) atLogin = startAtLogin(plan, io)
@@ -36,8 +34,8 @@ export async function setup(plan: Plan | null, now: Partial<Settings>, io: Setup
       io.say('It no longer starts by itself.', 'ok')
     }
   }
-  const open = await io.ask('Open the browser by itself for new links?', now.open ?? true, 'Otherwise copy the link it shows into your browser.')
-  const settings = { atLogin, open }
+  // only what is asked here: an older version also kept whether to open the browser, which no version does now
+  const settings = { atLogin }
   io.saveSettings(settings)
   return settings
 }
