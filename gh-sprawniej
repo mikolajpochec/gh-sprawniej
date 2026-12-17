@@ -1,0 +1,16 @@
+#!/bin/sh
+# What `gh sprawniej` runs. gh starts it in whatever folder you are in, and Bun would read bunfig.toml, .env and
+# tsconfig.json from there, so it moves to its own folder first and reads none of them.
+# A released version is one file from build.sh, which doesn't need Bun.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+here=$(cd "$(dirname "$self")" && pwd -P) || exit 1
+cd "$here" || exit 1
+command -v bun >/dev/null 2>&1 || { echo "This version of the connector needs Bun (https://bun.sh)." >&2; exit 1; }
+exec bun --no-env-file --config=/dev/null ./main.ts "$@"

@@ -1,0 +1,109 @@
+/**
+ * Which browsers may use the connector. A browser is let in once, with a short-lived code from the link the connector
+ * opens, and gets a long random secret of its own that it signs requests with (protocol.ts). Both are kept in one
+ * file only the person can read, so `gh sprawniej forget` ends them even while the connector runs.
+ */
+import { createHash, randomBytes } from 'node:crypto'
+
+export interface Pairing {
+  /** keyId of the secret */
+  id: string
+  /** the secret, to check signatures with */
+  key: string
+  /** the GitHub account it was connected as: it stays this one even when `gh auth switch` picks another */
+  login: string
+  /** the page it was connected from */
+  origin: string
+  at: string
+  /** last used (to the hour); a pairing unused for EXPIRES is forgotten */
+  used: string
+}
+
+export interface State {
+  browsers: Pairing[]
+  /** the one code that can connect a browser now, and the account it connects as */
+  code?: { hash: string; login: string; until: number }
+}
+
+export interface Store {
+  load: () => State
+  save: (s: State) => void
+}
+
+export const CODE_LASTS = 10 * 60_000
+export const EXPIRES = 30 * 24 * 60 * 60_000
+
+/** the same as keyId in protocol.ts, without waiting */
+const idOf = (secret: string) => createHash('sha256').update(`sprawniej-pairing\n${secret}`).digest('hex').slice(0, 32)
+const hashOf = (code: string) => createHash('sha256').update(code).digest('hex')
+const HOUR = 60 * 60_000
+
+export class Pairings {
+  private store: Store
+  private now: () => number
+
+  constructor(store: Store, now: () => number = Date.now) {
+    this.store = store
+    this.now = now
+  }
+
+  /** the file, without browsers that weren't used for too long */
+  private state(): State {
+    const s = this.store.load()
+    const live = s.browsers.filter((p) => this.now() - Date.parse(p.used) < EXPIRES)
+    if (live.length === s.browsers.length) return s
+    const kept = { ...s, browsers: live }
+    this.store.save(kept)
+    return kept
+  }
+
+  get count(): number {
+    return this.state().browsers.length
+  }
+
+  /** a new code that connects a browser as `login`; the one before stops working */
+  newCode(login: string): string {
+    const code = randomBytes(16).toString('base64url')
+    this.store.save({ ...this.state(), code: { hash: hashOf(code), login, until: this.now() + CODE_LASTS } })
+    return code
+  }
+
+  /**
+   * The account this code connects, or null. It works once. Wrong tries don't end it: it is far too long to guess,
+   * and a limit would only let anything on this computer stop people from connecting.
+   */
+  useCode(code: string): string | null {
+    const s = this.state()
+    const c = s.code
+    if (!c || this.now() > c.until || hashOf(code) !== c.hash) return null
+    this.store.save({ browsers: s.browsers })
+    return c.login
+  }
+
+  /** let a browser in; returns its secret */
+  add(login: string, origin: string): string {
+    const secret = randomBytes(32).toString('base64url')
+    const at = new Date(this.now()).toISOString()
+    const s = this.state()
+    this.store.save({ ...s, browsers: [...s.browsers, { id: idOf(secret), key: secret, login, origin, at, used: at }] })
+    return secret
+  }
+
+  find(id: string, origin: string): Pairing | undefined {
+    return this.state().browsers.find((p) => p.id === id && p.origin === origin)
+  }
+
+  /** note that it was used, so it doesn't expire */
+  touch(id: string): void {
+    const s = this.state()
+    const p = s.browsers.find((x) => x.id === id)
+    if (!p || this.now() - Date.parse(p.used) < HOUR) return
+    const used = new Date(this.now()).toISOString()
+    this.store.save({ ...s, browsers: s.browsers.map((x) => (x.id === id ? { ...x, used } : x)) })
+  }
+
+  remove(id: string): void {
+    const s = this.state()
+    this.store.save({ ...s, browsers: s.browsers.filter((p) => p.id !== id) })
+  }
+}

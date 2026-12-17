@@ -1,0 +1,13 @@
+{
+  "//": "Bun reads the nearest tsconfig.json when it runs main.ts. This one is the connector's own, so no other file counts.",
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["ES2023"],
+    "types": ["bun"],
+    "module": "nodenext",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "strict": true
+  }
+}
