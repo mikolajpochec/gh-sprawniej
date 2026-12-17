@@ -1,5 +1,5 @@
 /**
- * GitHub and the connector on real ports, gh made up. Call `useFakeWorld()` at the top of a test file: every test then
+ * GitHub and the connector on real ports, gh made up. Call `fakeWorldEachTest()` at the top of a test file: every test then
  * starts with a fresh one. Sprawniej's own tests of the page talking to the connector use it too.
  */
 import { afterEach, beforeEach, expect } from 'bun:test'
@@ -52,7 +52,7 @@ export function checks(req: Request): Response | undefined {
   return undefined
 }
 
-export function useFakeWorld() {
+export function fakeWorldEachTest() {
 beforeEach(() => {
   seen = []
   paired = []

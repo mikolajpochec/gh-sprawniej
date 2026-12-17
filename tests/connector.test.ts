@@ -8,9 +8,9 @@ import { fileStore } from '../store.ts'
 import { opened, opener, tidyOpened } from '../open.ts'
 import { CONNECTOR_HEADER, helloMac, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
 import { connector, type Gh } from '../server.ts'
-import { useFakeWorld, APP, SHA, fake, github, local, pairings, mem, seen, paired, world, restart, hello, bootOf, sealedTo, call, ana, refusedAs, writes, memory } from './harness.ts'
+import { fakeWorldEachTest, APP, SHA, fake, github, local, pairings, mem, seen, paired, world, restart, hello, bootOf, sealedTo, call, ana, refusedAs, writes, memory } from './harness.ts'
 
-useFakeWorld()
+fakeWorldEachTest()
 
 const base = '/repos/acme/workspace-sprawniej-web'
 const json = (v: unknown) => JSON.stringify(v)
