@@ -109,14 +109,15 @@ async function unseal(session: string, way: Way, id: string, nonce: string, seal
 const stringsOnly = (v: unknown, names: string[]): v is Record<string, string> =>
   !!v && typeof v === 'object' && !Array.isArray(v) && Object.entries(v).every(([k, x]) => names.includes(k) && typeof x === 'string')
 
-/** a request sealed for one start of the connector: the header names the pairing and nonce, the body is all the rest */
+/** a request sealed for one start of the connector: the header names the pairing and nonce, and tags the body's size; the body is all the rest */
 export async function sealRequest(secret: string, boot: string, req: Asked, at = Date.now(), nonce = newNonce()): Promise<{ header: string; nonce: string; body: Uint8Array }> {
   const id = await keyId(secret)
   const h = new Headers(req.headers)
   const headers = Object.fromEntries(SENT_HEADERS.filter((n) => h.has(n)).map((n) => [n, h.get(n)!]))
   const meta = { at, method: req.method.toUpperCase(), path: req.path, headers, hasBody: req.body !== undefined }
-  const body = await seal(await sessionKey(secret, boot), 'request', id, nonce, meta, req.body === undefined ? undefined : text.encode(req.body))
-  return { header: `${id}.${nonce}`, nonce, body }
+  const session = await sessionKey(secret, boot)
+  const body = await seal(session, 'request', id, nonce, meta, req.body === undefined ? undefined : text.encode(req.body))
+  return { header: `${id}.${nonce}.${await sizeTag(session, id, nonce, body.length)}`, nonce, body }
 }
 
 /** the request, or null when it wasn't sealed with this key for this pairing and nonce, or was changed on the way */
@@ -151,7 +152,15 @@ export function sameMac(a: string, b: string): boolean {
 }
 
 /** a hello's or a sealed request's header: `<pairing id>.<nonce>` */
-export function readTag(header: string): { id: string; nonce: string } | null {
-  const m = /^([0-9a-f]{32})\.([\w-]{1,64})$/.exec(header)
-  return m ? { id: m[1], nonce: m[2] } : null
+export function readTag(header: string): { id: string; nonce: string; mac?: string } | null {
+  const m = /^([0-9a-f]{32})\.([\w-]{1,64})(?:\.([0-9a-f]{64}))?$/.exec(header)
+  return m ? { id: m[1], nonce: m[2], ...(m[3] && { mac: m[3] }) } : null
+}
+
+/**
+ * Shows, before the body is read, that a sealed request comes from the page: only it and the connector hold the
+ * session key. Covers the body's size, so the connector reads exactly what the page sent, or nothing.
+ */
+export async function sizeTag(session: string, id: string, nonce: string, size: number): Promise<string> {
+  return hex(await crypto.subtle.sign('HMAC', await hmacKey(session), text.encode(`sprawniej-size\n${id}\n${nonce}\n${size}`)))
 }

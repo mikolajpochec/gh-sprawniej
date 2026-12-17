@@ -1,6 +1,6 @@
 /** The connector's answers to the Sprawniej page: who may ask, and passing requests on to GitHub with gh's key. */
 import type { Pairings } from './pairings.ts'
-import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, keyId, newNonce, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, WINDOW } from './protocol.ts'
+import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, keyId, newNonce, openRequest, PROOF_HEADER, readTag, sameMac, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, sizeTag, WINDOW } from './protocol.ts'
 import { allow, reserved, type Check } from './rules.ts'
 
 export interface Gh {
@@ -31,8 +31,8 @@ const TIMEOUT = 60_000
 /** a workspace stays known for this long, so a save doesn't ask GitHub again */
 const KNOWN = 10 * 60_000
 
-type Refusal = 'not-paired' | 'hello' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'unreachable'
-const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, unreachable: 502 }
+type Refusal = 'not-paired' | 'hello' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'not-clean' | 'unreachable'
+const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, 'not-clean': 403, unreachable: 502 }
 
 const text = new TextEncoder()
 
@@ -57,7 +57,8 @@ export function withoutCloneKey(body: Uint8Array): Uint8Array | null {
     drop(data)
     return text.encode(JSON.stringify(data))
   } catch {
-    return raw.includes('temp_clone_token') ? null : body
+    // can't be read, or too deep to look through: passed on only when it can't hold the name at all
+    return raw.includes('temp_clone_token') || raw.includes('\\u') ? null : body
   }
 }
 
@@ -66,18 +67,23 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
   const hosts = [`127.0.0.1:${o.port}`, `localhost:${o.port}`]
   /** this start of the connector: requests sealed for another one can't be opened */
   const boot = newNonce()
+  // a link made before this start may have been caught by something that held the port meanwhile
+  o.pairings.dropCode()
   const sessions = new Map<string, Promise<string>>()
   const session = (id: string, secret: string) => {
     let k = sessions.get(id)
     if (!k) sessions.set(id, (k = sessionKey(secret, boot)))
     return k
   }
-  /** nonces already used, until their requests are too old to be used anyway */
+  /** nonces already used, until their requests are too old to be used anyway (on a clock that never jumps) */
   const used = new Map<string, number>()
+  let swept = 0
   const workspaces = new Map<string, number>()
 
   /** GitHub, with `key`. A workspace that moved answers with its new address: followed by hand, so the key never leaves GitHub */
   async function github(key: string, method: string, path: string, body?: string, from: Record<string, string> = {}): Promise<Response> {
+    // a workspace that moved: the same thing at its new address, `/repositories/<id>`, and nothing else
+    const inRepo = /^\/repos\/[^/]+\/[^/]+(.*)$/.exec(path)?.[1]
     // the headers Sprawniej always sends (src/github/api.ts), whatever the page asks for
     const headers = new Headers({ Authorization: `Bearer ${key}`, 'User-Agent': 'sprawniej-connector', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' })
     if (body !== undefined) headers.set('Content-Type', 'application/json')
@@ -88,14 +94,16 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
       const res = await fetch(to, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT), tls: { rejectUnauthorized: true } } as RequestInit)
       const next = [301, 302, 307, 308].includes(res.status) ? res.headers.get('location') : null
       if (!next) return res
-      to = new URL(next, to).href
-      if (new URL(to).origin !== new URL(upstream).origin) break
+      const target = new URL(next, to)
+      const moved = /^\/repositories\/\d+(.*)$/.exec(target.pathname + target.search)?.[1]
+      if (target.origin !== new URL(upstream).origin || inRepo === undefined || moved !== inRepo) break
+      to = target.href
     }
     throw new Error('GitHub sent us somewhere else.')
   }
 
-  /** true = fine, false = refused, 401 = GitHub doesn't take the key */
-  async function check(c: Check, key: string): Promise<boolean | 401> {
+  /** true = fine, false = not a workspace, 'not-clean' = would change GitHub's own files, 401 = GitHub doesn't take the key */
+  async function check(c: Check, key: string): Promise<boolean | 'not-clean' | 401> {
     const get = async (path: string) => {
       const res = await github(key, 'GET', path)
       if (res.status === 401) throw 401
@@ -119,15 +127,27 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
         case 'empty':
           return await empty(c.repo)
         case 'clean': {
-          const commit = await get(`/repos/${c.repo}/git/commits/${c.sha}`)
-          if (!commit.ok) return false
-          const tree = ((await commit.json()) as { tree?: { sha?: string } }).tree?.sha
-          if (!tree || !/^[0-9a-f]{40}$/.test(tree)) return false
-          const top = await get(`/repos/${c.repo}/git/trees/${tree}`)
-          if (!top.ok) return false
-          const listed = (await top.json()) as { tree?: { path?: string }[]; truncated?: boolean }
-          // a listing cut short could hide it
-          return Array.isArray(listed.tree) && listed.truncated === false && !listed.tree.some((e) => reserved(String(e.path)))
+          /** a version's top folder, listed in full, or null */
+          const top = async (commitSha: string) => {
+            const commit = await get(`/repos/${c.repo}/git/commits/${commitSha}`)
+            if (!commit.ok) return null
+            const tree = ((await commit.json()) as { tree?: { sha?: string } }).tree?.sha
+            if (!tree || !/^[0-9a-f]{40}$/.test(tree)) return null
+            const listed = await get(`/repos/${c.repo}/git/trees/${tree}`)
+            if (!listed.ok) return null
+            const t = (await listed.json()) as { tree?: { path?: string; mode?: string; type?: string; sha?: string }[]; truncated?: boolean }
+            // a listing cut short could hide one
+            return Array.isArray(t.tree) && t.truncated === false ? t.tree.map((e) => `${e.mode} ${e.type} ${e.sha} ${e.path}`) : null
+          }
+          const next = await top(c.sha)
+          if (!next) return 'not-clean'
+          const own = next.filter((e) => reserved(e.split(' ').slice(3).join(' ')))
+          if (!own.length) return true
+          // GitHub's own files already there may stay, exactly as they are where the branch is now
+          const head = await get(`/repos/${c.repo}/git/ref/heads/${c.branch}`)
+          const at = head.ok ? ((await head.json()) as { object?: { sha?: string } }).object?.sha : undefined
+          const now = at && /^[0-9a-f]{40}$/.test(at) ? await top(at) : null
+          return now !== null && own.every((e) => now.includes(e)) ? true : 'not-clean'
         }
       }
     } catch (e) {
@@ -184,16 +204,23 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
     const tag = url.pathname === SEALED_PATH && req.method === 'POST' ? readTag(req.headers.get(CONNECTOR_HEADER) ?? '') : null
     const who = tag ? o.pairings.find(tag.id, origin) : undefined
     if (!tag || !who) return plain('not-paired', 'This browser isn’t connected.')
-    // read only for a browser it knows
     const sealing = await session(who.id, who.key)
+    const once = `${who.id}.${tag.nonce}`
+    // the body is read only when its tag shows the page sealed it, for this start, at this size, and only once
+    const size = Number(req.headers.get('content-length'))
+    const fits = !!tag.mac && Number.isSafeInteger(size) && sameMac(tag.mac, await sizeTag(sealing, who.id, tag.nonce, size))
+    // sealed for an earlier start, too old, used already or changed: the page seals it again after a new hello
+    const again = () => plain('hello', 'Say hello again.')
+    if (!fits || used.has(once)) return again()
     const asked = await openRequest(sealing, who.id, tag.nonce, new Uint8Array(await req.arrayBuffer()))
     // checked and noted in one step, with no waiting in between, so two copies can't both get in
-    const now = Date.now()
-    for (const [k, until] of used) if (until < now) used.delete(k)
-    const once = `${who.id}.${tag.nonce}`
-    // sealed for an earlier start, too old, used already or changed: the page seals it again after a new hello
-    if (!asked || Math.abs(now - asked.at) > WINDOW || used.has(once)) return plain('hello', 'Say hello again.')
-    used.set(once, asked.at + 2 * WINDOW)
+    const tick = performance.now()
+    if (tick - swept > WINDOW) {
+      swept = tick
+      for (const [k, until] of used) if (until < tick) used.delete(k)
+    }
+    if (!asked || Math.abs(Date.now() - asked.at) > WINDOW || used.has(once)) return again()
+    used.set(once, tick + 3 * WINDOW)
     o.pairings.touch(who.id)
 
     /** every answer from here is sealed, so only the page can read it, and knows it came from here */
@@ -210,7 +237,7 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
     if (!verdict) return no('refused', 'The connector doesn’t pass this on.')
 
     /** the checks, then the request itself */
-    const attempt = async (key: string): Promise<Response | false | 401> => {
+    const attempt = async (key: string): Promise<Response | false | 'not-clean' | 401> => {
       for (const c of verdict.checks) {
         const ok = await check(c, key)
         if (ok !== true) return ok
@@ -235,6 +262,7 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
         if (res === 401 || (res instanceof Response && res.status === 401)) return signedOut()
       }
       if (res === false) return no('not-workspace', 'The connector only does this in Sprawniej workspaces.')
+      if (res === 'not-clean') return no('not-clean', 'The connector doesn’t change the files GitHub itself reads.')
       const headers = new Headers()
       for (const h of SHOWN) if (res.headers.has(h)) headers.set(h, res.headers.get(h)!)
       const empty = res.status === 204 || res.status === 304

@@ -3,15 +3,14 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { GhMissing, ghCli } from './gh.ts'
-import { openLink } from './open.ts'
+import { listen } from './listen.ts'
+import { openLink, tidyOpened } from './open.ts'
 import { Pairings } from './pairings.ts'
 import { DEFAULT_PORT as PORT } from './protocol.ts'
 import { connector } from './server.ts'
 import { fileStore } from './store.ts'
 
 const APP = 'https://mikolajpochec.github.io/sprawniej/'
-/** the biggest request the page sends: one file of a save (src/github/api.ts sends big ones on their own) */
-const BIGGEST = 64 * 1024 * 1024
 
 // gh starts an extension in whatever folder you are in, maybe a repository someone else made: nothing is looked up there
 process.chdir(homedir())
@@ -79,20 +78,14 @@ const login = await gh
 const pairings = new Pairings(store)
 const onPair = (who: string) => console.log(`A browser connected as @${who}.`)
 try {
-  Bun.serve({
-    hostname: '127.0.0.1',
-    port,
-    // never shares the port: a second connector, or anything else on it, means this one doesn't start
-    reusePort: false,
-    idleTimeout: 120,
-    maxRequestBodySize: BIGGEST,
-    development: false,
-    error: () => new Response('Something went wrong.\n', { status: 500 }),
-    fetch: connector({ port, origins: [app.origin], pairings, gh, onPair }),
-  })
+  listen(port, connector({ port, origins: [app.origin], pairings, gh, onPair }))
 } catch (e) {
   fail((e as { code?: string }).code === 'EADDRINUSE' ? `Port ${port} is taken, maybe by the connector in another window. Close that one, or the program using the port.` : String(e))
 }
+
+// the page opened on Linux goes with the connector
+process.on('exit', tidyOpened)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => process.exit(0))
 
 const canAsk = !!process.stdin.isTTY
 

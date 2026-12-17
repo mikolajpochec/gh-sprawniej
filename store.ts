@@ -1,12 +1,25 @@
 /** Where the connector keeps pairings: one file only the person can read (~/.config/sprawniej-connector). */
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { State, Store } from './pairings.ts'
 
 const EMPTY = (): State => ({ browsers: [] })
-/** a lock older than this was left by a program that stopped halfway */
+/** a lock with nobody named in it yet, older than this, was left by a program that stopped halfway */
 const STALE = 10_000
+/** no change takes this long: a lock this old is left over, whoever it names (their number may be someone else's by now) */
+const ANCIENT = 10 * 60_000
+
+/** is the program with this number still running? */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    // there, but someone else's
+    return (e as { code?: string }).code === 'EPERM'
+  }
+}
 /** what a save writes before it moves it in place */
 const TEMP = /^browsers\.json\.[0-9a-f]+$/
 
@@ -24,10 +37,15 @@ export interface FileStore extends Store {
   problem: () => string | null
 }
 
-/** `uid`: who runs this (tests pretend to be someone else); null on Windows, where folders work differently */
-export function fileStore(dir: string, o: { uid?: () => number | null } = {}): FileStore {
+/**
+ * `uid`: who runs this (tests pretend to be someone else); null on Windows, where folders work differently.
+ * `wait`: how long to wait for another program's lock before giving up.
+ */
+export function fileStore(dir: string, o: { uid?: () => number | null; wait?: number } = {}): FileStore {
   const file = join(dir, 'browsers.json')
   const lock = join(dir, 'lock')
+  const owner = join(lock, 'owner')
+  const wait = o.wait ?? 5000
   const uid = o.uid ?? (() => (process.getuid ? process.getuid() : null))
 
   /** a file from an older version, or one copied in, may be readable by others */
@@ -58,25 +76,44 @@ export function fileStore(dir: string, o: { uid?: () => number | null } = {}): F
     return null
   }
 
-  /** one program at a time changes the file: a folder made only if it isn't there is the lock */
+  /** the lock's holder (`<pid> <token>`), and whether it is left over */
+  function leftOver(): boolean {
+    let age: number
+    try {
+      age = Date.now() - statSync(lock).mtimeMs
+    } catch {
+      return false
+    }
+    let held: string
+    try {
+      held = readFileSync(owner, 'utf8')
+    } catch {
+      // made, but nobody named in it yet
+      return age > STALE
+    }
+    const pid = Number(held.split(' ')[0])
+    return age > ANCIENT || !Number.isSafeInteger(pid) || pid <= 0 || !running(pid)
+  }
+
+  /**
+   * One program at a time changes the file. The lock is a folder (made only if it isn't there) naming its program;
+   * it is taken over only once that program has ended, and each program lets go only of its own.
+   */
   function locked<T>(fn: () => T): T {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     tighten()
     const bad = problem()
     if (bad) throw new Error(bad)
+    const me = `${process.pid} ${randomBytes(8).toString('hex')}`
     for (let waited = 0; ; waited += 5) {
       try {
         mkdirSync(lock, { mode: 0o700 })
+        writeFileSync(owner, me, { mode: 0o600, flag: 'wx' })
         break
       } catch (e) {
         if ((e as { code?: string }).code !== 'EEXIST') throw e
-        let age = 0
-        try {
-          age = Date.now() - statSync(lock).mtimeMs
-        } catch {
-          continue
-        }
-        if (age > STALE || waited > 2 * STALE) rmSync(lock, { recursive: true, force: true })
+        if (leftOver()) rmSync(lock, { recursive: true, force: true })
+        else if (waited >= wait) throw new Error(`Another Sprawniej connector is busy with ${file}. Try again in a moment.`)
         else pause(5)
       }
     }
@@ -86,9 +123,9 @@ export function fileStore(dir: string, o: { uid?: () => number | null } = {}): F
       return fn()
     } finally {
       try {
-        rmdirSync(lock)
+        if (readFileSync(owner, 'utf8') === me) rmSync(lock, { recursive: true, force: true })
       } catch {
-        /* taken over as stale */
+        /* taken over meanwhile */
       }
     }
   }

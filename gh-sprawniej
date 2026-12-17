@@ -31,4 +31,4 @@ while [ -L "$self" ]; do
 done
 cd "${self%/*}" || exit 1
 command -v bun >/dev/null 2>&1 || { echo "This version of the connector needs Bun (https://bun.sh)." >&2; exit 1; }
-exec bun --no-env-file --config=/dev/null ./main.ts "$@"
+exec bun --no-install --no-env-file --config=/dev/null ./main.ts "$@"

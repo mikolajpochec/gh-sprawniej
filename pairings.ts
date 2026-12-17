@@ -74,6 +74,14 @@ export class Pairings {
     return code
   }
 
+  /** no code works any more (the connector started again: a link made before may have been seen by someone else) */
+  dropCode(): void {
+    this.locked(() => {
+      const s = this.state()
+      if (s.code) this.store.save({ ...s, code: undefined })
+    })
+  }
+
   /**
    * The account this code connects, or null. It works once. Wrong tries don't end it: it is far too long to guess,
    * and a limit would only let anything on this computer stop people from connecting.

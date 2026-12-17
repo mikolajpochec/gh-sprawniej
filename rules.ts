@@ -12,7 +12,7 @@ export type Check =
   /** a repository with nothing saved yet (a workspace being created) */
   | { kind: 'empty'; repo: string }
   /** a saved version with no `.github` folder at the top, which GitHub would run */
-  | { kind: 'clean'; repo: string; sha: string }
+  | { kind: 'clean'; repo: string; sha: string; branch: string }
 
 export interface Pass {
   /** GitHub's path */
@@ -50,7 +50,7 @@ const shape =
     exact(v, need, may) !== null
 const person = shape({ name: str, email: str }, { date: str })
 const list =
-  (each: V, max = 1000): V =>
+  (each: V, max: number): V =>
   (v) =>
     Array.isArray(v) && v.length <= max && v.every(each)
 
@@ -64,7 +64,19 @@ const IGNORED = /[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f
  * (`.gitmodules`, ...), Windows' short names (`GIT~1`), and names that end in a dot or a space (Windows drops those).
  */
 export function reserved(name: string): boolean {
-  return name.toLowerCase().startsWith('.git') || /~\d+$/.test(name) || /[. ]$/.test(name) || IGNORED.test(name)
+  const n = name.toLowerCase()
+  return (
+    n.startsWith('.git') ||
+    // GitHub runs what is in it when someone opens a codespace
+    n.startsWith('.devcontainer') ||
+    // Windows' short names, also with a stream after them (`GIT~1::$INDEX_ALLOCATION`) or an extension
+    /~\d+(?:$|[.:])/.test(n) ||
+    /[. ]$/.test(n) ||
+    // characters Windows doesn't allow in a name, or reads as a stream
+    // oxlint-disable-next-line no-control-regex -- control characters are what it looks for
+    /[<>:"|?*\u0000-\u001f]/.test(n) ||
+    IGNORED.test(n)
+  )
 }
 
 /** a file's place in a workspace: plain names only, never GitHub's or git's own */
@@ -105,15 +117,17 @@ interface Route {
   /** what may follow `?`: exactly these keys, each once, each value as given */
   query?: Record<string, RegExp>
   /** the body it must have; no `body` = none at all */
-  body?: (b: unknown) => Body | null
+  body?: (b: unknown, m: string[]) => Body | null
   checks?: (m: string[], b: Body | undefined) => Check[]
 }
 
 const repoOf = (m: string[], i = 1) => `${m[i]}/${m[i + 1]}`
 const workspace = (m: string[]): Check[] => [{ kind: 'workspace', repo: repoOf(m) }]
 const readable = (m: string[]): Check[] => [{ kind: 'readable', repo: repoOf(m) }]
-const NEW_REPO = (b: unknown) =>
-  exact(b, { name: str, private: is(true) }, { description: str, has_issues: bool, has_wiki: bool, has_projects: bool, auto_init: bool })
+/** a name GitHub doesn't give a meaning of its own: the organization's profile (`.github`), a website (`x.github.io`), the account's page (its own name) */
+const repoName = (owner?: string): V => (v) => typeof v === 'string' && !!v && !v.startsWith('.') && !/\.github\.io$/i.test(v) && (!owner || v.toLowerCase() !== owner.toLowerCase())
+const NEW_REPO = (owner?: string) => (b: unknown) =>
+  exact(b, { name: repoName(owner), private: is(true) }, { description: str, has_issues: bool, has_wiki: bool, has_projects: bool, auto_init: bool })
 
 const SHA = '[0-9a-f]{40}'
 const HUNDRED = { per_page: /^100$/ }
@@ -143,10 +157,10 @@ const LIST: Route[] = [
       return [{ kind: 'workspace', repo: `${v.owner}/${v.name}` }]
     },
   },
-  { method: 'POST', path: '/user/repos', body: NEW_REPO },
-  { method: 'POST', path: `${ORG}/repos`, body: NEW_REPO },
+  { method: 'POST', path: '/user/repos', body: NEW_REPO() },
+  { method: 'POST', path: `${ORG}/repos`, body: (b, m) => NEW_REPO(m[1])(b) },
   { method: 'POST', path: `${REPO}/git/blobs`, body: (b) => exact(b, { content: str, encoding: (v) => v === 'utf-8' || v === 'base64' }), checks: workspace },
-  { method: 'POST', path: `${REPO}/git/trees`, body: (b) => exact(b, { tree: list(treeEntry) }, { base_tree: sha }), checks: workspace },
+  { method: 'POST', path: `${REPO}/git/trees`, body: (b) => exact(b, { tree: list(treeEntry, 50_000) }, { base_tree: sha }), checks: workspace },
   { method: 'POST', path: `${REPO}/git/commits`, body: (b) => exact(b, { message: str, tree: sha, parents: (v) => Array.isArray(v) && v.length === 1 && sha(v[0]), author: person, committer: person }), checks: workspace },
 
   { method: 'PUT', path: `${REPO}/collaborators/${N}`, body: (b) => exact(b, { permission: is('push') }), checks: workspace },
@@ -161,9 +175,9 @@ const LIST: Route[] = [
   { method: 'PATCH', path: '/user/repository_invitations/\\d+' },
   {
     method: 'PATCH',
-    path: `${REPO}/git/refs/heads/.+`,
+    path: `${REPO}/git/refs/heads/(.+)`,
     body: (b) => exact(b, { sha, force: is(false) }),
-    checks: (m, b) => [...workspace(m), { kind: 'clean', repo: repoOf(m), sha: b!.sha as string }],
+    checks: (m, b) => [...workspace(m), { kind: 'clean', repo: repoOf(m), sha: b!.sha as string, branch: m[3] }],
   },
 ]
 const ROUTES = LIST.map((r) => ({ ...r, re: new RegExp(`^${r.path}$`) }))
@@ -211,7 +225,7 @@ export function allow(method: string, path: string, body?: string): Pass | null 
       } catch {
         return null
       }
-      checked = r.body(parsed) ?? undefined
+      checked = r.body(parsed, m) ?? undefined
       if (!checked) return null
     } else if (body) return null
     return { path, ...(checked && { body: JSON.stringify(checked) }), checks: r.checks?.(m, checked) ?? [] }

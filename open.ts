@@ -29,13 +29,25 @@ export function opener(platform: string, url: string, dir: string): Opener {
   return { cmd: 'xdg-open', args: [path], file: { path, html: `<!doctype html><meta http-equiv="refresh" content="0;url=${to}"><a href="${to}">Connect Sprawniej</a>\n` } }
 }
 
+/** folders holding a page opened on Linux, removed when the connector stops */
+export const opened = new Set<string>()
+export function tidyOpened(): void {
+  for (const dir of opened) rmSync(dir, { recursive: true, force: true })
+  opened.clear()
+}
+
 /** open it; failures are ignored, the link is in the terminal too */
 export function openLink(url: string): void {
   const o = opener(process.platform, url, process.platform === 'darwin' || process.platform === 'win32' ? '' : mkdtempSync(join(tmpdir(), 'sprawniej-')))
   if (o.file) {
     writeFileSync(o.file.path, o.file.html, { mode: 0o600, flag: 'wx' })
+    const dir = join(o.file.path, '..')
+    opened.add(dir)
     // gone once the browser has read it (the code works for ten minutes anyway)
-    setTimeout(() => rmSync(join(o.file!.path, '..'), { recursive: true, force: true }), 60_000).unref()
+    setTimeout(() => {
+      rmSync(dir, { recursive: true, force: true })
+      opened.delete(dir)
+    }, 60_000).unref()
   }
   // in full, so a program of the same name in the folder it was started from never runs
   const cmd =
