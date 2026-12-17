@@ -1,6 +1,6 @@
 /**
  * What the connector passes on to GitHub: the requests Sprawniej makes (src/github/api.ts), with the bodies it sends,
- * and only for workspaces. A new call in api.ts needs a line here too (tests/connector.test.ts makes every call).
+ * and only for workspaces. A new call in api.ts needs a line here too, or the connector refuses it.
  */
 
 /** asked of GitHub before the request goes out (server.ts) */

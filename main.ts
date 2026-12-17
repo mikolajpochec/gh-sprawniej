@@ -1,13 +1,21 @@
-/** `gh sprawniej`: starts the connector and connects a browser to it. */
+/**
+ * `gh sprawniej`: connects a browser to the connector, starting the connector first when it doesn't run yet.
+ * `gh sprawniej serve` is the connector alone, as it starts at login (service.ts); it never shows a link.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
+import { findProgram } from './find.ts'
 import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
 import { openLink, tidyOpened } from './open.ts'
 import { Pairings } from './pairings.ts'
 import { DEFAULT_PORT as PORT } from './protocol.ts'
 import { connector } from './server.ts'
+import { plan, serviceProgram } from './service.ts'
+import { setup, type Settings } from './setup.ts'
 import { fileStore } from './store.ts'
 
 const APP = 'https://mikolajpochec.github.io/sprawniej/'
@@ -17,7 +25,8 @@ process.chdir(homedir())
 
 const HELP = `Sprawniej connector: use Sprawniej with the GitHub CLI's sign-in, without a GitHub key in the browser.
 
-  gh sprawniej           start it (the first time, it opens Sprawniej to connect your browser)
+  gh sprawniej           connect a browser (starting the connector first if it doesn't run)
+  gh sprawniej setup     choose whether it starts by itself when you log in, and more
   gh sprawniej forget    disconnect every browser
 
   --app <address>        another address of Sprawniej (default ${APP})
@@ -47,14 +56,16 @@ if (values.help) {
   console.log(HELP)
   process.exit(0)
 }
+const command = positionals[0]
+if (positionals.length > 1 || (command !== undefined && !['forget', 'setup', 'serve'].includes(command))) fail(HELP)
 
 // a relative one is to be ignored (XDG Base Directory spec), and it would point into whatever folder this was
 const xdg = process.env.XDG_CONFIG_HOME
-const store = fileStore(join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.config'), 'sprawniej-connector'))
+const configHome = xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.config')
+const dir = join(configHome, 'sprawniej-connector')
+const store = fileStore(dir)
 const unsafe = store.problem()
 if (unsafe) fail(unsafe)
-
-if (positionals.length && positionals[0] !== 'forget') fail(HELP)
 
 const port = Number(values.port)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) fail('The port is a number from 1024 to 65535.')
@@ -63,40 +74,187 @@ const app = new URL(values.app)
 // over plain http anyone on the way could change the page, and it would hold your connection
 if (app.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(app.hostname)) fail('--app over http works only for this computer (localhost). Use an https address.')
 
-if (positionals[0] === 'forget') {
+if (command === 'forget') {
   store.clear()
   console.log('Every browser is disconnected.')
   process.exit(0)
 }
-const gh = ghCli()
-const login = await gh
-  .login()
-  .catch((e: unknown) =>
-    fail(e instanceof GhMissing ? 'The GitHub CLI isn’t installed. Get it from https://cli.github.com, then run: gh auth login' : 'The GitHub CLI isn’t signed in, or GitHub can’t be reached. Run: gh auth login'),
-  )
 
-const pairings = new Pairings(store)
-const onPair = (who: string) => console.log(`A browser connected as @${who}.`)
-try {
-  listen(port, connector({ port, origins: [app.origin], pairings, gh, onPair }))
-} catch (e) {
-  fail((e as { code?: string }).code === 'EADDRINUSE' ? `Port ${port} is taken, maybe by the connector in another window. Close that one, or the program using the port.` : String(e))
+// ---------- settings and starting at login ----------
+
+const settingsFile = join(dir, 'settings.json')
+function readSettings(): Partial<Settings> | null {
+  try {
+    const s = JSON.parse(readFileSync(settingsFile, 'utf8')) as Partial<Settings> | null
+    return s && typeof s === 'object' ? s : {}
+  } catch {
+    return null
+  }
+}
+/** written whole and moved in place */
+function writePrivate(file: string, text: string) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  const temp = `${file}.${process.pid}.tmp`
+  writeFileSync(temp, text, { mode: 0o600 })
+  renameSync(temp, file)
 }
 
+/** one of the computer's own programs, by its full name */
+function runProgram(cmd: string[]): number {
+  const program = isAbsolute(cmd[0]) ? cmd[0] : findProgram(cmd[0])
+  if (!program) return 127
+  return Bun.spawnSync([program, ...cmd.slice(1)], { stdout: 'ignore', stderr: 'ignore' }).exitCode ?? 1
+}
+
+/** how this computer would start the connector at login, with what it was started with now */
+function loginPlan() {
+  // a release is one program; from the source, Bun runs this file
+  const compiled = Bun.main.startsWith('/$bunfs/') || /~BUN/.test(Bun.main)
+  const ghPath = process.env.GH_PATH && isAbsolute(process.env.GH_PATH) ? process.env.GH_PATH : findProgram('gh')
+  const args = ['serve', ...(values.app !== APP ? ['--app', values.app] : []), ...(port !== PORT ? ['--port', String(port)] : [])]
+  const env: Record<string, string> = { HOME: homedir(), PATH: [...new Set([...(ghPath ? [dirname(ghPath)] : []), '/usr/bin', '/bin'])].join(':') }
+  if (ghPath) env.GH_PATH = ghPath
+  if (xdg && isAbsolute(xdg)) env.XDG_CONFIG_HOME = xdg
+  const spec = { program: serviceProgram({ execPath: process.execPath, main: Bun.main, compiled, args }), env, home: homedir(), log: join(homedir(), 'Library', 'Logs', 'sprawniej-connector.log') }
+  return plan(process.platform, spec, { uid: process.getuid?.() ?? 0, configHome })
+}
+
+async function runSetup(): Promise<Settings> {
+  const p = loginPlan()
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  try {
+    return await setup(p, readSettings() ?? {}, {
+      ask: async (q, yes) => {
+        const a = (await rl.question(`? ${q} ${yes ? '(Y/n)' : '(y/N)'} `)).trim()
+        return a === '' ? yes : /^y/i.test(a)
+      },
+      say: (l) => console.log(l),
+      installed: () => !!p && existsSync(p.file),
+      write: (f, c) => writePrivate(f, c),
+      remove: (f) => rmSync(f, { force: true }),
+      run: runProgram,
+      saveSettings: (s) => writePrivate(settingsFile, JSON.stringify(s, null, 2)),
+    })
+  } finally {
+    rl.close()
+  }
+}
+
+if (command === 'setup') {
+  if (!process.stdin.isTTY) fail('Run “gh sprawniej setup” in a terminal. It asks a few questions.')
+  await runSetup()
+  console.log('\nRun “gh sprawniej” to connect a browser.')
+  process.exit(0)
+}
+
+// ---------- the connector ----------
+
+/** which connector runs now, so a second `gh sprawniej` only makes a link for it */
+const runningFile = join(dir, 'running.json')
+function running(): boolean {
+  try {
+    const r = JSON.parse(readFileSync(runningFile, 'utf8')) as { pid?: unknown; port?: unknown }
+    if (typeof r.pid !== 'number' || r.port !== port) return false
+    process.kill(r.pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const gh = ghCli()
+const pairings = new Pairings(store)
+
+/** start the connector here; false when the port is taken */
+function serve(onPair: (login: string) => void): boolean {
+  try {
+    listen(port, connector({ port, origins: [app.origin], pairings, gh, onPair }))
+  } catch (e) {
+    if ((e as { code?: string }).code === 'EADDRINUSE') return false
+    fail(String(e))
+  }
+  writePrivate(runningFile, JSON.stringify({ pid: process.pid, port }))
+  process.on('exit', () => {
+    try {
+      if ((JSON.parse(readFileSync(runningFile, 'utf8')) as { pid?: number }).pid === process.pid) rmSync(runningFile, { force: true })
+    } catch {
+      /* gone already */
+    }
+  })
+  return true
+}
 // the page opened on Linux goes with the connector
 process.on('exit', tidyOpened)
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => process.exit(0))
 
-const canAsk = !!process.stdin.isTTY
+if (command === 'serve') {
+  // as it starts at login: no questions, no links; what it says goes to a log
+  if (!serve((who) => console.log(`${new Date().toISOString()} A browser connected as @${who}.`))) fail(`Port ${port} is taken. The connector didn’t start.`)
+  console.log(`${new Date().toISOString()} Sprawniej connector is running on port ${port}.`)
+} else {
+  const canAsk = !!process.stdin.isTTY
+  let settings = readSettings()
+  // the first time in a terminal: the few questions
+  if (canAsk && settings === null) settings = await runSetup()
+  const open = values.open && settings?.open !== false
 
-function connectBrowser(open: boolean) {
-  app.hash = `#/connect/${port}/${pairings.newCode(login)}`
-  console.log(`\nConnect a browser as @${login} with this link. It works once, for 10 minutes.\n${app.href}\n`)
-  if (open) openLink(app.href)
+  const login = await gh
+    .login()
+    .catch((e: unknown) =>
+      fail(e instanceof GhMissing ? 'The GitHub CLI isn’t installed. Get it from https://cli.github.com, then run: gh auth login' : 'The GitHub CLI isn’t signed in, or GitHub can’t be reached. Run: gh auth login'),
+    )
+
+  /** a link for the connector running here; the code goes in the file it reads */
+  const connectBrowser = (): string => {
+    const code = pairings.newCode(login)
+    app.hash = `#/connect/${port}/${code}`
+    console.log(`\nConnect a browser as @${login} with this link. It works once, for 10 minutes.\n${app.href}\n`)
+    if (open) openLink(app.href)
+    return code
+  }
+
+  /** the connector already runs (it started at login, or in another window): connect a browser to it, then end */
+  const linkFor = async (): Promise<void> => {
+    console.log(settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.')
+    if (pairings.count && !canAsk) return
+    let code: string | undefined
+    if (pairings.count) console.log('Press Enter for a link to connect another browser, or Ctrl+C to quit.')
+    else code = connectBrowser()
+    if (canAsk) {
+      if (code) console.log('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.')
+      process.stdin.on('data', () => {
+        if (code) pairings.dropCode(code)
+        code = connectBrowser()
+      })
+    }
+    // the link stops working when this ends
+    process.on('exit', () => code && pairings.dropCode(code))
+    for (;;) {
+      await Bun.sleep(500)
+      if (!code) continue
+      const state = pairings.codeState(code)
+      if (state === 'used') {
+        console.log(`A browser connected as @${login}.`)
+        code = undefined
+        process.exit(0)
+      }
+      if (state === 'gone') {
+        code = undefined
+        if (!canAsk) fail('The link stopped working (too old, or a newer one was made). Run “gh sprawniej” again.')
+        console.log('That link stopped working (too old, or a newer one was made). Press Enter for a new one.')
+      }
+    }
+  }
+
+  // started at login just now: give it a moment
+  for (let i = 0; i < 50 && settings?.atLogin && !running(); i++) await Bun.sleep(100)
+
+  if (running()) await linkFor()
+  else if (serve((who) => console.log(`A browser connected as @${who}.`))) {
+    console.log(`Sprawniej connector is running. Keep this window open, and press Ctrl+C to stop.`)
+    if (port !== PORT) console.log(`The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`)
+    if (canAsk) console.log('Press Enter to connect another browser.')
+    if (!pairings.count) connectBrowser()
+    if (canAsk) process.stdin.on('data', () => connectBrowser())
+  } else fail(`Port ${port} is taken, maybe by another program. Close it, then run “gh sprawniej” again.`)
 }
-
-console.log(`Sprawniej connector is running. Keep this window open, and press Ctrl+C to stop.`)
-if (port !== PORT) console.log(`The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`)
-if (canAsk) console.log('Press Enter to connect another browser.')
-if (!pairings.count) connectBrowser(values.open)
-if (canAsk) process.stdin.on('data', () => connectBrowser(values.open))

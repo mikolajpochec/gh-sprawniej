@@ -23,6 +23,8 @@ export interface State {
   browsers: Pairing[]
   /** the one code that can connect a browser now, and the account it connects as */
   code?: { hash: string; login: string; until: number }
+  /** the hash of the last code used, so the program that made it knows a browser connected */
+  usedCode?: string
 }
 
 export interface Store {
@@ -74,11 +76,24 @@ export class Pairings {
     return code
   }
 
-  /** no code works any more (the connector started again: a link made before may have been seen by someone else) */
-  dropCode(): void {
+  /**
+   * No code works any more (the connector started again: a link made before may have been seen by someone else).
+   * With `code`: only that one, if it is still the one.
+   */
+  dropCode(code?: string): void {
     this.locked(() => {
       const s = this.state()
-      if (s.code) this.store.save({ ...s, code: undefined })
+      if (s.code && (code === undefined || s.code.hash === hashOf(code))) this.store.save({ ...s, code: undefined })
+    })
+  }
+
+  /** a code made here: still waiting for a browser, used by one, or gone (too old, replaced or forgotten) */
+  codeState(code: string): 'waiting' | 'used' | 'gone' {
+    return this.locked(() => {
+      const s = this.state()
+      const h = hashOf(code)
+      if (s.usedCode === h) return 'used'
+      return s.code?.hash === h && this.now() <= s.code.until ? 'waiting' : 'gone'
     })
   }
 
@@ -91,7 +106,7 @@ export class Pairings {
       const s = this.state()
       const c = s.code
       if (!c || this.now() > c.until || hashOf(code) !== c.hash) return null
-      this.store.save({ browsers: s.browsers })
+      this.store.save({ browsers: s.browsers, usedCode: c.hash })
       return c.login
     })
   }
