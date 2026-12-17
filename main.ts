@@ -2,7 +2,8 @@
  * `gh sprawniej`: connects a browser to the connector, starting the connector first when it doesn't run yet.
  * `gh sprawniej serve` is the connector alone, as it starts at login (service.ts); it never shows a link.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -13,7 +14,7 @@ import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
 import { openLink, tidyOpened } from './open.ts'
 import { Pairings } from './pairings.ts'
-import { DEFAULT_PORT as PORT, showShortCode } from './protocol.ts'
+import { CONNECTOR_HEADER, DEFAULT_PORT as PORT, showShortCode } from './protocol.ts'
 import { connector } from './server.ts'
 import { plan, serviceProgram } from './service.ts'
 import { setup, type Settings } from './setup.ts'
@@ -30,7 +31,8 @@ const err = colors(colorOn(process.stderr, process.env))
 
 const help = (c = out) => `${c.bold('Sprawniej connector')} ${c.dim('· use Sprawniej with the GitHub CLI’s sign-in, without a GitHub key in the browser')}
 
-  ${c.cyan('gh sprawniej')}           connect a browser (starting the connector first if it doesn't run)
+  ${c.cyan('gh sprawniej')}           connect a browser (starting the connector in the background first if it doesn't run)
+  ${c.cyan('gh sprawniej stop')}      stop the connector running in the background
   ${c.cyan('gh sprawniej setup')}     choose whether it starts by itself when you log in, and more
   ${c.cyan('gh sprawniej forget')}    disconnect every browser
 
@@ -38,7 +40,7 @@ const help = (c = out) => `${c.bold('Sprawniej connector')} ${c.dim('· use Spra
   ${c.cyan('--port')} <number>        another port, for Sprawniej's development server only ${c.dim(`(default ${PORT})`)}
   ${c.cyan('--no-open')}              only show the link, don't open the browser
 
-${c.dim('To remove it, run “gh sprawniej setup”, answer no to starting by itself, then “gh extension remove sprawniej”.')}
+${c.dim('To remove it, run “gh sprawniej setup”, answer no to starting by itself, run “gh sprawniej stop”, then “gh extension remove sprawniej”.')}
 `
 
 function fail(message: string): never {
@@ -70,7 +72,7 @@ if (values.help) {
   process.exit(0)
 }
 const command = positionals[0]
-if (positionals.length > 1 || (command !== undefined && !['forget', 'setup', 'serve'].includes(command))) failHelp()
+if (positionals.length > 1 || (command !== undefined && !['forget', 'setup', 'serve', 'stop'].includes(command))) failHelp()
 
 // a relative one is to be ignored (XDG Base Directory spec), and it would point into whatever folder this was
 const xdg = process.env.XDG_CONFIG_HOME
@@ -121,13 +123,16 @@ function runProgram(cmd: string[]): number {
   return Bun.spawnSync([program, ...cmd.slice(1)], { stdout: 'ignore', stderr: 'ignore' }).exitCode ?? 1
 }
 
+/** how the connector is started (at login or in the background), with the address and port of this run */
+// the address as it was read, so nothing odd in how it was typed ends up in the service
+const serveArgs = () => ['serve', ...(app.href !== APP ? ['--app', new URL(values.app).href] : []), ...(port !== PORT ? ['--port', String(port)] : [])]
+/** a release is one program; from the source, Bun runs this file */
+const compiled = Bun.main.startsWith('/$bunfs/') || /~BUN/.test(Bun.main)
+
 /** how this computer would start the connector at login, with what it was started with now */
 function loginPlan() {
-  // a release is one program; from the source, Bun runs this file
-  const compiled = Bun.main.startsWith('/$bunfs/') || /~BUN/.test(Bun.main)
   const ghPath = process.env.GH_PATH && isAbsolute(process.env.GH_PATH) ? process.env.GH_PATH : findProgram('gh')
-  // the address as it was read, so nothing odd in how it was typed ends up in the service
-  const args = ['serve', ...(app.href !== APP ? ['--app', new URL(values.app).href] : []), ...(port !== PORT ? ['--port', String(port)] : [])]
+  const args = serveArgs()
   const env: Record<string, string> = { HOME: homedir(), PATH: [...new Set([...(ghPath ? [dirname(ghPath)] : []), '/usr/bin', '/bin'])].join(':') }
   if (ghPath) env.GH_PATH = ghPath
   if (xdg && isAbsolute(xdg)) env.XDG_CONFIG_HOME = xdg
@@ -177,17 +182,57 @@ if (command === 'setup') {
 
 // ---------- the connector ----------
 
-/** which connector runs on this port, so a second `gh sprawniej` only makes a link for it */
+/** which connector runs on this port (its process), noted by the connector itself */
 const runningFile = join(dir, `running-${port}.json`)
-function running(): boolean {
+function notedPid(): number | undefined {
   try {
     const r = JSON.parse(readFileSync(runningFile, 'utf8')) as { pid?: unknown }
-    if (typeof r.pid !== 'number') return false
-    process.kill(r.pid, 0)
-    return true
+    return typeof r.pid === 'number' ? r.pid : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Who answers on the port: a connector for this run's address, one for another address (--app), or nothing of ours.
+ * Asked, never read from the note, which one that ended badly may leave.
+ */
+async function onPort(): Promise<'ours' | 'other' | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/hello`, { method: 'POST', headers: { Origin: app.origin }, signal: AbortSignal.timeout(1000) })
+    if (res.headers.has(CONNECTOR_HEADER)) return 'ours'
+    return res.status === 403 && (await res.text()).startsWith('Only the Sprawniej page') ? 'other' : null
+  } catch {
+    return null
+  }
+}
+const answering = async () => (await onPort()) === 'ours'
+
+/** the noted process is a connector serving, never another program that got its number since */
+function isConnector(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
   } catch {
     return false
   }
+  if (process.platform === 'win32') return true
+  const ps = Bun.spawnSync(['/bin/ps', '-p', String(pid), '-o', 'command='], { stderr: 'ignore' })
+  const line = ps.stdout.toString()
+  return /sprawniej/.test(line) && /\bserve\b/.test(line)
+}
+
+if (command === 'stop') {
+  const pid = notedPid()
+  if (pid === undefined || !(await onPort()) || !isConnector(pid)) {
+    console.log(note(out, 'info', 'Sprawniej connector isn’t running.'))
+    process.exit(0)
+  }
+  // it ends cleanly, so what started it at login doesn't start it again before the next login
+  process.kill(pid, 'SIGTERM')
+  for (let i = 0; i < 60 && (await onPort()); i++) await Bun.sleep(50)
+  const atLogin = readSettings()?.atLogin
+  console.log(note(out, 'ok', `Sprawniej connector is stopped.${atLogin ? ` ${out.dim('It starts again when you log in.')}` : ''}`))
+  process.exit(0)
 }
 
 const gh = ghCli()
@@ -246,14 +291,15 @@ if (command === 'serve') {
     return code
   }
 
-  /** the connector already runs (it started at login, or in another window): connect a browser to it, then end */
+  /** the connector runs (at login, or in the background): connect a browser to it, then end */
   const linkFor = async (): Promise<void> => {
-    console.log(note(out, 'ok', settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.'))
     // run by a script, with a browser connected already: nothing to do
     if (!linkAtStart({ terminal: canAsk, paired: pairings.count > 0 })) return
     let code: string | undefined = connectBrowser()
     if (canAsk) {
-      console.log(out.dim('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.'))
+      console.log(out.dim('Waiting for the browser. Press Enter for a new link, or Ctrl+C to close this.'))
+      // only when this closes: the connector itself goes on
+      process.on('exit', () => console.log(`\n${out.dim('The connector goes on in the background. To stop it, run')} ${out.cyan(`gh sprawniej stop${port !== PORT ? ` --port ${port}` : ''}`)}${out.dim('.')}`))
       process.stdin.on('data', () => {
         if (code) pairings.dropCode(code)
         code = connectBrowser()
@@ -278,19 +324,40 @@ if (command === 'serve') {
     }
   }
 
-  // started at login just now: give it a moment
-  for (let i = 0; i < 50 && settings?.atLogin && !running(); i++) await Bun.sleep(100)
+  /** start the connector on its own, so it goes on after this terminal closes; its words go to a log */
+  const startInBackground = async (): Promise<void> => {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const log = openSync(join(dir, 'connector.log'), 'a', 0o600)
+    const [program, ...args] = serviceProgram({ execPath: process.execPath, main: Bun.main, compiled, args: serveArgs() })
+    const child = spawn(program, args, { detached: true, stdio: ['ignore', log, log], env: process.env, cwd: homedir() })
+    closeSync(log)
+    let ended: number | null | undefined
+    child.on('exit', (code) => (ended = code ?? 1))
+    for (let i = 0; i < 200 && ended === undefined; i++) {
+      await Bun.sleep(50)
+      if (ended === undefined && (await answering())) {
+        child.unref()
+        return
+      }
+    }
+    if (ended === undefined) child.kill()
+    fail(ended === undefined ? `The connector didn’t start. See ${join(dir, 'connector.log')}.` : `Port ${port} is taken, maybe by another program. Close it, then run “gh sprawniej” again.`)
+  }
 
-  // this one runs the connector if the port is free (a note of one that ended badly may be left), else makes a link
-  // for the one that runs
-  if (serve((who) => console.log(note(out, 'ok', `A browser connected as ${out.bold(`@${who}`)}.`)))) {
-    console.log(note(out, 'ok', `Sprawniej connector is running. ${out.dim('Keep this window open, and press Ctrl+C to stop.')}`))
-    if (port !== PORT) console.log(note(out, 'info', `The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`))
-    let code = linkAtStart({ terminal: canAsk, paired: pairings.count > 0 }) ? connectBrowser() : undefined
-    if (canAsk) console.log(out.dim('Press Enter for a new link, to connect another browser.'))
-    if (canAsk) process.stdin.on('data', () => (code = connectBrowser()))
-    // its link ends with it
-    process.on('exit', () => code && pairings.dropCode(code))
-  } else if (running()) await linkFor()
-  else fail(`Port ${port} is taken, maybe by another program. Close it, then run “gh sprawniej” again.`)
+  // started at login just now: give it a moment
+  for (let i = 0; i < 50 && settings?.atLogin && !(await answering()); i++) await Bun.sleep(100)
+
+  const there = await onPort()
+  if (there === 'other')
+    fail(`A connector for another address of Sprawniej runs on port ${port}. Stop it with “gh sprawniej stop${port !== PORT ? ` --port ${port}` : ''}”, then run this again.`)
+  const shown = app.href !== APP ? ` for ${out.cyan(app.href)}` : ''
+  if (there === 'ours') {
+    const where = settings?.atLogin ? 'it starts by itself when you log in' : 'in the background'
+    console.log(note(out, 'ok', `Sprawniej connector is running${shown} ${out.dim(`(${where})`)}.`))
+  } else {
+    await startInBackground()
+    console.log(note(out, 'ok', `Sprawniej connector is running${shown} ${out.dim('(in the background)')}.`))
+  }
+  if (port !== PORT) console.log(note(out, 'info', `The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`))
+  await linkFor()
 }

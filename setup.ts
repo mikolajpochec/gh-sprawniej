@@ -28,7 +28,7 @@ export async function setup(plan: Plan | null, now: Partial<Settings>, io: Setup
   let atLogin = false
   if (!plan) io.say('Starting by itself at login isn’t offered on this system yet. Run “gh sprawniej” when you use Sprawniej.', 'info')
   else {
-    const hint = o.app ? `It will connect to ${o.app}, as this run does.` : 'So Sprawniej can always save, without a terminal open.'
+    const hint = o.app ? `It will connect to ${o.app}, as this run does.` : 'Otherwise run “gh sprawniej” again after you restart your computer.'
     const want = await io.ask('Start the connector when you log in?', now.atLogin ?? true, hint)
     if (want) atLogin = startAtLogin(plan, io)
     else if (io.installed()) {
