@@ -65,3 +65,8 @@ const marks: Record<Kind, (c: Colors) => string> = {
 export function note(c: Colors, kind: Kind, text: string): string {
   return `${marks[kind](c)} ${text}`
 }
+
+/** what came of the answer above it */
+export function detail(c: Colors, kind: Kind, text: string): string {
+  return kind === 'warn' || kind === 'error' ? `  ${c.dim('└')} ${(kind === 'warn' ? c.yellow : c.red)(text)}` : c.dim(`  └ ${text}`)
+}

@@ -18,7 +18,7 @@ import { connector } from './server.ts'
 import { plan, serviceProgram } from './service.ts'
 import { setup, type Settings } from './setup.ts'
 import { fileStore } from './store.ts'
-import { answered, colorOn, colors, note, question, rows } from './style.ts'
+import { answered, colorOn, colors, detail, note, question, rows } from './style.ts'
 
 const APP = 'https://mikolajpochec.github.io/sprawniej/'
 
@@ -155,7 +155,8 @@ async function runSetup(): Promise<Settings> {
         console.log(answered(out, q, value))
         return value
       },
-      say: (l, kind) => console.log(kind ? note(out, kind, l) : out.dim(l)),
+      // what came of an answer hangs under it; the rest is plain
+      say: (l, kind) => console.log(kind === 'ok' || kind === 'warn' ? detail(out, kind, l) : kind ? note(out, kind, l) : out.dim(l)),
       installed: () => !!p && existsSync(p.file),
       write: (f, c) => writePrivate(f, c),
       remove: (f) => rmSync(f, { force: true }),
