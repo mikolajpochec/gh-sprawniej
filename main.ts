@@ -160,7 +160,7 @@ async function runSetup(): Promise<Settings> {
       remove: (f) => rmSync(f, { force: true }),
       run: runProgram,
       saveSettings: (s) => writePrivate(settingsFile, JSON.stringify(s, null, 2)),
-    })
+    }, development ? { app: port !== PORT ? `${app.href} on port ${port}` : app.href } : {})
   } finally {
     rl.close()
   }
@@ -223,8 +223,8 @@ if (command === 'serve') {
 } else {
   const canAsk = !!process.stdin.isTTY
   let settings = readSettings()
-  // the first time in a terminal: the few questions (not for a development run, which would start that at login)
-  if (canAsk && settings === null && !development) settings = await runSetup()
+  // the first time in a terminal: the few questions (a development run says the address starting at login would use)
+  if (canAsk && settings === null) settings = await runSetup()
   const open = values.open && settings?.open !== false
 
   const login = await gh
