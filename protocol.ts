@@ -1,7 +1,8 @@
 /**
  * How the Sprawniej page and the connector trust each other. The secret from pairing never travels again.
- * 1. Hello: the page names its pairing (a hash of the secret) and a nonce; the connector answers with the id of this
- *    start of it (`boot`), signed with the secret.
+ * 1. Hello: the page names its pairing (a hash of the secret), a nonce and the version of this protocol it speaks; the
+ *    connector answers with the id of this start of it (`boot`) and its own version, both signed with the secret.
+ *    Either side can then say the other is too old (`OLDEST_PAGE`, `OLDEST_CONNECTOR`).
  * 2. Every request after that is sealed (AES-GCM) with a key for this start only (`sessionKey`): its time, method,
  *    address, headers and body, all of it. It goes to one address (`SEALED_PATH`), so a program holding the port while
  *    the connector is off learns nothing from it. Each answer is sealed back for that request.
@@ -10,6 +11,18 @@
  */
 
 export const DEFAULT_PORT = 47615
+/**
+ * The version of this protocol. Raise it with any change the other side has to know about (a new step, a new sealed
+ * field), and raise `OLDEST_PAGE` or `OLDEST_CONNECTOR` only when the other side can't work at all without it.
+ * People update the connector later than the page, so a page keeps working with older connectors where it can.
+ */
+export const PROTOCOL = 1
+/** the oldest connector this page works with */
+export const OLDEST_CONNECTOR = 1
+/** the oldest page this connector works with */
+export const OLDEST_PAGE = 1
+/** the version the page speaks, on its hello */
+export const PROTOCOL_HEADER = 'X-Sprawniej-Protocol'
 /** which pairing and nonce, on the way there; the reason for a refusal nobody can seal, on the way back */
 export const CONNECTOR_HEADER = 'X-Sprawniej-Connector'
 /** the hello's signature */
@@ -46,8 +59,11 @@ export const newNonce = () => b64url(crypto.getRandomValues(new Uint8Array(16)).
 /** the key requests and answers are sealed with, for one start of the connector */
 export const sessionKey = (secret: string, boot: string) => mac(secret, `sprawniej-session\n${boot}`)
 
-/** the connector's signature on its hello answer */
-export const helloMac = (secret: string, nonce: string, boot: string) => mac(secret, `sprawniej-hello\n${nonce}\n${boot}`)
+/** the connector's signature on its hello answer: this start of it, and the version it speaks */
+export const helloMac = (secret: string, nonce: string, boot: string, protocol: number) => mac(secret, `sprawniej-hello\n${nonce}\n${boot}\n${protocol}`)
+
+/** a version as one side said it: a whole number, or 0 when it said none or something else */
+export const readProtocol = (said: unknown): number => (typeof said === 'number' && Number.isSafeInteger(said) && said > 0 ? said : typeof said === 'string' && /^[1-9]\d{0,5}$/.test(said) ? Number(said) : 0)
 
 /** what the page asks; `path` as the connector will see it */
 export interface Asked {

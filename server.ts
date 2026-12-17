@@ -1,6 +1,6 @@
 /** The connector's answers to the Sprawniej page: who may ask, and passing requests on to GitHub with gh's key. */
 import type { Pairings } from './pairings.ts'
-import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, keyId, newNonce, openRequest, PROOF_HEADER, readTag, sameMac, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, sizeTag, WINDOW } from './protocol.ts'
+import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, OLDEST_PAGE, PROTOCOL, PROTOCOL_HEADER, readProtocol, keyId, newNonce, openRequest, PROOF_HEADER, readTag, sameMac, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, sizeTag, WINDOW } from './protocol.ts'
 import { allow, OURS, reserved, type Check } from './rules.ts'
 
 export interface Gh {
@@ -31,8 +31,8 @@ const TIMEOUT = 60_000
 /** a workspace stays known for this long, so a save doesn't ask GitHub again */
 const KNOWN = 10 * 60_000
 
-type Refusal = 'not-paired' | 'hello' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'not-clean' | 'unreachable'
-const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, 'not-clean': 403, unreachable: 502 }
+type Refusal = 'not-paired' | 'hello' | 'page-too-old' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'not-clean' | 'unreachable'
+const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'page-too-old': 426, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, 'not-clean': 403, unreachable: 502 }
 
 const text = new TextEncoder()
 
@@ -185,7 +185,7 @@ export function connector(o: Options): Connector {
     if (req.method === 'OPTIONS')
       return new Response(null, {
         status: 204,
-        headers: { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': [CONNECTOR_HEADER, 'Content-Type'].join(', '), 'Access-Control-Max-Age': '7200' },
+        headers: { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': [CONNECTOR_HEADER, PROTOCOL_HEADER, 'Content-Type'].join(', '), 'Access-Control-Max-Age': '7200' },
       })
 
     const url = new URL(req.url)
@@ -214,7 +214,9 @@ export function connector(o: Options): Connector {
       const h = readTag(req.headers.get(CONNECTOR_HEADER) ?? '')
       const known = h ? o.pairings.find(h.id, origin) : undefined
       if (!h || !known) return plain('not-paired', 'This browser isn’t connected.')
-      return Response.json({ boot }, { headers: { ...cors, [PROOF_HEADER]: await helloMac(known.key, h.nonce, boot) } })
+      // a newer page knows how to talk to an older connector, so only a page that is too old is told
+      if (readProtocol(req.headers.get(PROTOCOL_HEADER)) < OLDEST_PAGE) return plain('page-too-old', 'This page of Sprawniej is older than the connector. Reload it.')
+      return Response.json({ boot, protocol: PROTOCOL }, { headers: { ...cors, [PROOF_HEADER]: await helloMac(known.key, h.nonce, boot, PROTOCOL) } })
     }
 
     // everything else is sealed for this start of the connector, for this request only

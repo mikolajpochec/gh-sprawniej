@@ -6,7 +6,7 @@ import { allow, type Pass } from '../rules.ts'
 import { CODE_LASTS, EXPIRES, Pairings } from '../pairings.ts'
 import { fileStore } from '../store.ts'
 import { opened, opener, tidyOpened } from '../open.ts'
-import { CONNECTOR_HEADER, helloMac, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
+import { CONNECTOR_HEADER, helloMac, OLDEST_PAGE, PROTOCOL, PROTOCOL_HEADER, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
 import { connector, type Gh } from '../server.ts'
 import { fakeWorldEachTest, APP, SHA, fake, github, local, pairings, mem, seen, paired, world, restart, hello, bootOf, sealedTo, call, ana, refusedAs, writes, memory } from './harness.ts'
 
@@ -81,8 +81,11 @@ describe('protocol: the secret is never sent, requests and answers are sealed', 
     expect(await sessionKey('s', 'a')).not.toBe(await sessionKey('s', 'b'))
     expect(await sessionKey('s', 'a')).not.toBe(await sessionKey('t', 'a'))
     expect(await sessionKey('s', 'a')).not.toBe('s')
-    expect(await helloMac('s', 'n', 'boot')).not.toBe(await helloMac('s', 'm', 'boot'))
-    expect(await helloMac('s', 'n', 'boot')).not.toBe(await helloMac('t', 'n', 'boot'))
+    expect(await helloMac('s', 'n', 'boot', 1)).not.toBe(await helloMac('s', 'm', 'boot', 1))
+    expect(await helloMac('s', 'n', 'boot', 1)).not.toBe(await helloMac('t', 'n', 'boot', 1))
+    // the version is signed too, so nothing on the way can make a connector look older or newer
+    expect(await helloMac('s', 'n', 'boot', 1)).not.toBe(await helloMac('s', 'n', 'boot', 2))
+    expect(await helloMac('s', 'n', 'boot', 1)).not.toBe(await helloMac('s', 'n', 'boot1', 1))
   })
 
   test('each request gets its own nonce, and the same request never looks the same twice', async () => {
@@ -811,8 +814,9 @@ describe('connector', () => {
     const secret = ana()
     const { res, nonce } = await hello(secret)
     expect(res.status).toBe(200)
-    const { boot } = (await res.json()) as { boot: string }
-    expect(res.headers.get(PROOF_HEADER)).toBe(await helloMac(secret, nonce, boot))
+    const { boot, protocol } = (await res.json()) as { boot: string; protocol: number }
+    expect(protocol).toBe(PROTOCOL)
+    expect(res.headers.get(PROOF_HEADER)).toBe(await helloMac(secret, nonce, boot, PROTOCOL))
     const unknown = (await hello('not-a-pairing')).res
     expect(unknown.status).toBe(401)
     expect(refusedAs(unknown)).toBe('not-paired')
@@ -820,6 +824,25 @@ describe('connector', () => {
     expect(bad.status).toBe(401)
     const other = await fetch(`http://127.0.0.1:${local.port}/hello`, { method: 'POST', headers: { Origin: 'https://evil.example', [CONNECTOR_HEADER]: `${await keyId(secret)}.n` } })
     expect(other.status).toBe(403)
+    expect(seen).toHaveLength(0)
+  })
+
+  test('hello: a page older than the connector works with is told so, and a newer one is answered', async () => {
+    const secret = ana()
+    const helloAs = async (version?: string) =>
+      fetch(`http://127.0.0.1:${local.port}/hello`, {
+        method: 'POST',
+        headers: { Origin: APP, [CONNECTOR_HEADER]: `${await keyId(secret)}.n`, ...(version === undefined ? {} : { [PROTOCOL_HEADER]: version }) },
+      })
+    for (const old of [undefined, '', String(OLDEST_PAGE - 1), 'x', '1.5', '-1', '1e3']) {
+      const res = await helloAs(old)
+      expect([old, res.status, refusedAs(res)]).toEqual([old, 426, 'page-too-old'])
+      expect(res.headers.get(PROOF_HEADER)).toBeNull()
+    }
+    for (const fine of [String(OLDEST_PAGE), String(PROTOCOL), String(PROTOCOL + 5)]) expect([fine, (await helloAs(fine)).status]).toEqual([fine, 200])
+    // a stranger still only learns it isn't connected, whatever version it says
+    const stranger = await fetch(`http://127.0.0.1:${local.port}/hello`, { method: 'POST', headers: { Origin: APP, [CONNECTOR_HEADER]: 'nobody.n', [PROTOCOL_HEADER]: '0' } })
+    expect(refusedAs(stranger)).toBe('not-paired')
     expect(seen).toHaveLength(0)
   })
 
@@ -1110,6 +1133,7 @@ describe('connector', () => {
     const { res } = await call('/github/user', { method: 'OPTIONS' })
     expect(res.status).toBe(204)
     expect(res.headers.get('access-control-allow-headers')?.toLowerCase()).toContain('x-sprawniej-connector')
+    expect(res.headers.get('access-control-allow-headers')?.toLowerCase()).toContain(PROTOCOL_HEADER.toLowerCase())
     expect(res.headers.get('access-control-allow-methods')).toBe('POST')
   })
 })

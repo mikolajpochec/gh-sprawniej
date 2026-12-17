@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, expect } from 'bun:test'
 import { Pairings, type State } from '../pairings.ts'
-import { CONNECTOR_HEADER, helloMac, keyId, openAnswer, PROOF_HEADER, SEALED_PATH, sealRequest, sessionKey } from '../protocol.ts'
+import { CONNECTOR_HEADER, helloMac, PROTOCOL, PROTOCOL_HEADER, keyId, openAnswer, PROOF_HEADER, SEALED_PATH, sealRequest, sessionKey } from '../protocol.ts'
 import { connector, type Gh } from '../server.ts'
 
 export const APP = 'https://mikolajpochec.github.io'
@@ -116,13 +116,13 @@ export interface Call {
 }
 /** the connector's hello: which start it is, signed with the pairing's secret */
 export async function hello(secret: string, nonce = 'hello-nonce') {
-  const res = await fetch(`http://127.0.0.1:${local.port}/hello`, { method: 'POST', headers: { Origin: APP, [CONNECTOR_HEADER]: `${await keyId(secret)}.${nonce}` } })
+  const res = await fetch(`http://127.0.0.1:${local.port}/hello`, { method: 'POST', headers: { Origin: APP, [CONNECTOR_HEADER]: `${await keyId(secret)}.${nonce}`, [PROTOCOL_HEADER]: String(PROTOCOL) } })
   return { res, nonce }
 }
 export async function bootOf(secret: string) {
   const { res, nonce } = await hello(secret)
-  const { boot } = (await res.json()) as { boot: string }
-  expect(res.headers.get(PROOF_HEADER)).toBe(await helloMac(secret, nonce, boot))
+  const { boot, protocol } = (await res.json()) as { boot: string; protocol: number }
+  expect(res.headers.get(PROOF_HEADER)).toBe(await helloMac(secret, nonce, boot, protocol))
   return boot
 }
 export const sealedTo = (body: Uint8Array, header: string, outer: Record<string, string> = {}) =>

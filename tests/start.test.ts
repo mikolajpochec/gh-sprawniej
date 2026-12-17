@@ -422,7 +422,7 @@ describe('talking to GitHub', () => {
       script,
       `import { connector } from ${JSON.stringify(join(dir, 'server.ts'))}
 import { Pairings } from ${JSON.stringify(join(dir, 'pairings.ts'))}
-import { CONNECTOR_HEADER, keyId, SEALED_PATH, sealRequest } from ${JSON.stringify(join(dir, 'protocol.ts'))}
+import { CONNECTOR_HEADER, keyId, PROTOCOL, PROTOCOL_HEADER, SEALED_PATH, sealRequest } from ${JSON.stringify(join(dir, 'protocol.ts'))}
 let heard = 0
 const fake = Bun.serve({ hostname: '127.0.0.1', port: 0, tls: { key: Bun.file(${JSON.stringify(join(root, 'key.pem'))}), cert: Bun.file(${JSON.stringify(join(root, 'cert.pem'))}) }, fetch: () => (heard++, Response.json({ login: 'ana' })) })
 let state = { browsers: [] }
@@ -430,7 +430,7 @@ const pairings = new Pairings({ load: () => state, save: (s) => (state = s) })
 const APP = 'https://app.example'
 const handle = connector({ port: 1, origins: [APP], pairings, gh: { login: async () => 'ana', token: async () => 'gho_ana' }, upstream: 'https://127.0.0.1:' + fake.port })
 const secret = pairings.add('ana', APP)
-const hi = await handle(new Request('http://127.0.0.1:1/hello', { method: 'POST', headers: { Origin: APP, Host: '127.0.0.1:1', [CONNECTOR_HEADER]: (await keyId(secret)) + '.hello1' } }))
+const hi = await handle(new Request('http://127.0.0.1:1/hello', { method: 'POST', headers: { Origin: APP, Host: '127.0.0.1:1', [CONNECTOR_HEADER]: (await keyId(secret)) + '.hello1', [PROTOCOL_HEADER]: String(PROTOCOL) } }))
 console.log('hello=' + hi.status)
 const { boot } = await hi.json()
 const sealed = await sealRequest(secret, boot, { method: 'GET', path: '/github/user' })
