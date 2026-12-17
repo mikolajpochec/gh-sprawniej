@@ -1,5 +1,6 @@
 /** `gh sprawniej setup`, and the first `gh sprawniej` in a terminal: a few questions, each with a default. */
 import type { Plan } from './service.ts'
+import type { Kind } from './style.ts'
 
 export interface Settings {
   /** start the connector whenever the person logs in */
@@ -9,9 +10,9 @@ export interface Settings {
 }
 
 export interface SetupIO {
-  /** a yes or no question; Enter alone gives `yes` */
-  ask: (question: string, yes: boolean) => Promise<boolean>
-  say: (line: string) => void
+  /** a yes or no question, short enough for one row, with more under it; Enter alone gives `yes` */
+  ask: (question: string, yes: boolean, hint?: string) => Promise<boolean>
+  say: (line: string, kind?: Kind) => void
   /** the start-at-login file is there now */
   installed: () => boolean
   write: (file: string, contents: string) => void
@@ -22,18 +23,18 @@ export interface SetupIO {
 }
 
 export async function setup(plan: Plan | null, now: Partial<Settings>, io: SetupIO): Promise<Settings> {
-  io.say('Sprawniej connector setup. Press Enter for the answer in capitals. Change it any time with: gh sprawniej setup\n')
+  io.say('Enter picks the answer in capitals. Change them any time with “gh sprawniej setup”.\n')
   let atLogin = false
-  if (!plan) io.say('Starting by itself at login isn’t offered on this system yet. Run “gh sprawniej” when you use Sprawniej.')
+  if (!plan) io.say('Starting by itself at login isn’t offered on this system yet. Run “gh sprawniej” when you use Sprawniej.', 'info')
   else {
-    const want = await io.ask('Start the connector by itself whenever you log in to this computer, so Sprawniej can always save?', now.atLogin ?? true)
+    const want = await io.ask('Start the connector when you log in?', now.atLogin ?? true, 'So Sprawniej can always save, without a terminal open.')
     if (want) atLogin = startAtLogin(plan, io)
     else if (io.installed()) {
       takeAway(plan, io)
-      io.say('It no longer starts by itself.')
+      io.say('It no longer starts by itself.', 'ok')
     }
   }
-  const open = await io.ask('Open Sprawniej in your browser by itself when a browser needs connecting?', now.open ?? true)
+  const open = await io.ask('Open the browser by itself for new links?', now.open ?? true, 'Otherwise copy the link it shows into your browser.')
   const settings = { atLogin, open }
   io.saveSettings(settings)
   return settings
@@ -48,7 +49,7 @@ function takeAway(plan: Plan, io: SetupIO) {
 
 /** written and started now; false (and nothing left behind) when the computer won't */
 function startAtLogin(plan: Plan, io: SetupIO): boolean {
-  const couldnt = (why: string) => io.say(`The computer couldn’t start it by itself (${why}). Run “gh sprawniej” when you use Sprawniej instead.`)
+  const couldnt = (why: string) => io.say(`The computer couldn’t start it by itself (${why}). Run “gh sprawniej” when you use Sprawniej instead.`, 'warn')
   // an older one may run: it stops first, and failing to stop what doesn't run is fine
   for (const cmd of plan.stop) io.run(cmd)
   try {
@@ -64,6 +65,6 @@ function startAtLogin(plan: Plan, io: SetupIO): boolean {
       return false
     }
   }
-  io.say('It starts by itself whenever you log in, and it runs now.')
+  io.say('It starts by itself whenever you log in, and it runs now.', 'ok')
   return true
 }

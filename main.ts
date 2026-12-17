@@ -17,27 +17,37 @@ import { connector } from './server.ts'
 import { plan, serviceProgram } from './service.ts'
 import { setup, type Settings } from './setup.ts'
 import { fileStore } from './store.ts'
+import { answered, colorOn, colors, note, question, rows } from './style.ts'
 
 const APP = 'https://mikolajpochec.github.io/sprawniej/'
 
 // gh starts an extension in whatever folder you are in, maybe a repository someone else made: nothing is looked up there
 process.chdir(homedir())
 
-const HELP = `Sprawniej connector: use Sprawniej with the GitHub CLI's sign-in, without a GitHub key in the browser.
+const out = colors(colorOn(process.stdout, process.env))
+const err = colors(colorOn(process.stderr, process.env))
 
-  gh sprawniej           connect a browser (starting the connector first if it doesn't run)
-  gh sprawniej setup     choose whether it starts by itself when you log in, and more
-  gh sprawniej forget    disconnect every browser
+const help = (c = out) => `${c.bold('Sprawniej connector')} ${c.dim('· use Sprawniej with the GitHub CLI’s sign-in, without a GitHub key in the browser')}
 
-  --app <address>        another address of Sprawniej (default ${APP})
-  --port <number>        another port, for Sprawniej's development server only (default ${PORT})
-  --no-open              only show the link, don't open the browser
+  ${c.cyan('gh sprawniej')}           connect a browser (starting the connector first if it doesn't run)
+  ${c.cyan('gh sprawniej setup')}     choose whether it starts by itself when you log in, and more
+  ${c.cyan('gh sprawniej forget')}    disconnect every browser
 
-To remove it, run "gh sprawniej setup", answer no to starting by itself, then "gh extension remove sprawniej".
+  ${c.cyan('--app')} <address>        another address of Sprawniej ${c.dim(`(default ${APP})`)}
+  ${c.cyan('--port')} <number>        another port, for Sprawniej's development server only ${c.dim(`(default ${PORT})`)}
+  ${c.cyan('--no-open')}              only show the link, don't open the browser
+
+${c.dim('To remove it, run “gh sprawniej setup”, answer no to starting by itself, then “gh extension remove sprawniej”.')}
 `
 
 function fail(message: string): never {
-  console.error(message)
+  console.error(note(err, 'error', message))
+  process.exit(1)
+}
+
+/** the plain help, after an error */
+function failHelp(message?: string): never {
+  console.error(`${message ? `${note(err, 'error', message)}\n\n` : ''}${help(err)}`)
   process.exit(1)
 }
 
@@ -49,17 +59,17 @@ function options() {
       allowNegative: true,
     })
   } catch (e) {
-    return fail(`${(e as Error).message}\n\n${HELP}`)
+    return failHelp((e as Error).message)
   }
 }
 
 const { values, positionals } = options()
 if (values.help) {
-  console.log(HELP)
+  console.log(help())
   process.exit(0)
 }
 const command = positionals[0]
-if (positionals.length > 1 || (command !== undefined && !['forget', 'setup', 'serve'].includes(command))) fail(HELP)
+if (positionals.length > 1 || (command !== undefined && !['forget', 'setup', 'serve'].includes(command))) failHelp()
 
 // a relative one is to be ignored (XDG Base Directory spec), and it would point into whatever folder this was
 const xdg = process.env.XDG_CONFIG_HOME
@@ -80,7 +90,7 @@ if (app.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(ap
 
 if (command === 'forget') {
   store.clear()
-  console.log('Every browser is disconnected.')
+  console.log(note(out, 'ok', 'Every browser is disconnected.'))
   process.exit(0)
 }
 
@@ -132,13 +142,19 @@ async function runSetup(): Promise<Settings> {
     console.log('')
     process.exit(130)
   })
+  console.log(`\n${out.bold('Sprawniej connector')} ${out.dim('· setup')}`)
   try {
     return await setup(p, readSettings() ?? {}, {
-      ask: async (q, yes) => {
-        const a = (await rl.question(`? ${q} ${yes ? '(Y/n)' : '(y/N)'} `)).trim()
-        return a === '' ? yes : /^y/i.test(a)
+      ask: async (q, yes, hint) => {
+        const asked = question(out, q, yes, hint)
+        const typed = await rl.question(asked)
+        const value = typed.trim() === '' ? yes : /^y/i.test(typed.trim())
+        // in a terminal, the question and what was typed become one line with the answer
+        if (out.on && process.stdout.isTTY) process.stdout.write(`\x1b[${rows(asked + typed, process.stdout.columns ?? 0)}A\r\x1b[J`)
+        console.log(answered(out, q, value))
+        return value
       },
-      say: (l) => console.log(l),
+      say: (l, kind) => console.log(kind ? note(out, kind, l) : out.dim(l)),
       installed: () => !!p && existsSync(p.file),
       write: (f, c) => writePrivate(f, c),
       remove: (f) => rmSync(f, { force: true }),
@@ -153,7 +169,7 @@ async function runSetup(): Promise<Settings> {
 if (command === 'setup') {
   if (!process.stdin.isTTY) fail('Run “gh sprawniej setup” in a terminal. It asks a few questions.')
   await runSetup()
-  console.log('\nRun “gh sprawniej” to connect a browser.')
+  console.log(`\n${out.dim('Run')} ${out.cyan('gh sprawniej')} ${out.dim('to connect a browser.')}`)
   process.exit(0)
 }
 
@@ -221,19 +237,19 @@ if (command === 'serve') {
   const connectBrowser = (): string => {
     const code = pairings.newCode(login)
     app.hash = `#/connect/${port}/${code}`
-    console.log(`\nConnect a browser as @${login} with this link. It works once, for 10 minutes.\n${app.href}\n`)
+    console.log(`\n  Connect a browser as ${out.bold(`@${login}`)} with this link. ${out.dim('It works once, for 10 minutes.')}\n  ${out.cyan(app.href)}\n`)
     if (open) openLink(app.href)
     return code
   }
 
   /** the connector already runs (it started at login, or in another window): connect a browser to it, then end */
   const linkFor = async (): Promise<void> => {
-    console.log(settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.')
+    console.log(note(out, 'ok', settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.'))
     // run by a script, with a browser connected already: nothing to do
     if (pairings.count && !canAsk) return
     let code: string | undefined = connectBrowser()
     if (canAsk) {
-      console.log('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.')
+      console.log(out.dim('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.'))
       process.stdin.on('data', () => {
         if (code) pairings.dropCode(code)
         code = connectBrowser()
@@ -246,14 +262,14 @@ if (command === 'serve') {
       if (!code) continue
       const state = pairings.codeState(code)
       if (state === 'used') {
-        console.log(`A browser connected as @${login}.`)
+        console.log(note(out, 'ok', `A browser connected as ${out.bold(`@${login}`)}.`))
         code = undefined
         process.exit(0)
       }
       if (state === 'gone') {
         code = undefined
         if (!canAsk) fail('The link stopped working (too old, or a newer one was made). Run “gh sprawniej” again.')
-        console.log('That link stopped working (too old, or a newer one was made). Press Enter for a new one.')
+        console.log(note(out, 'warn', 'That link stopped working (too old, or a newer one was made). Press Enter for a new one.'))
       }
     }
   }
@@ -263,10 +279,10 @@ if (command === 'serve') {
 
   // this one runs the connector if the port is free (a note of one that ended badly may be left), else makes a link
   // for the one that runs
-  if (serve((who) => console.log(`A browser connected as @${who}.`))) {
-    console.log(`Sprawniej connector is running. Keep this window open, and press Ctrl+C to stop.`)
-    if (port !== PORT) console.log(`The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`)
-    if (canAsk) console.log('Press Enter to connect another browser.')
+  if (serve((who) => console.log(note(out, 'ok', `A browser connected as ${out.bold(`@${who}`)}.`)))) {
+    console.log(note(out, 'ok', `Sprawniej connector is running. ${out.dim('Keep this window open, and press Ctrl+C to stop.')}`))
+    if (port !== PORT) console.log(note(out, 'info', `The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`))
+    if (canAsk) console.log(out.dim('Press Enter to connect another browser.'))
     let code = pairings.count ? undefined : connectBrowser()
     if (canAsk) process.stdin.on('data', () => (code = connectBrowser()))
     // its link ends with it
