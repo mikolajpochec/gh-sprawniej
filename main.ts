@@ -8,6 +8,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { findProgram } from './find.ts'
+import { linkAtStart } from './flow.ts'
 import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
 import { openLink, tidyOpened } from './open.ts'
@@ -246,7 +247,7 @@ if (command === 'serve') {
   const linkFor = async (): Promise<void> => {
     console.log(note(out, 'ok', settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.'))
     // run by a script, with a browser connected already: nothing to do
-    if (pairings.count && !canAsk) return
+    if (!linkAtStart({ terminal: canAsk, paired: pairings.count > 0 })) return
     let code: string | undefined = connectBrowser()
     if (canAsk) {
       console.log(out.dim('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.'))
@@ -282,8 +283,8 @@ if (command === 'serve') {
   if (serve((who) => console.log(note(out, 'ok', `A browser connected as ${out.bold(`@${who}`)}.`)))) {
     console.log(note(out, 'ok', `Sprawniej connector is running. ${out.dim('Keep this window open, and press Ctrl+C to stop.')}`))
     if (port !== PORT) console.log(note(out, 'info', `The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`))
-    if (canAsk) console.log(out.dim('Press Enter to connect another browser.'))
-    let code = pairings.count ? undefined : connectBrowser()
+    let code = linkAtStart({ terminal: canAsk, paired: pairings.count > 0 }) ? connectBrowser() : undefined
+    if (canAsk) console.log(out.dim('Press Enter for a new link, to connect another browser.'))
     if (canAsk) process.stdin.on('data', () => (code = connectBrowser()))
     // its link ends with it
     process.on('exit', () => code && pairings.dropCode(code))
