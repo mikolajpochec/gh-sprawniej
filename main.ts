@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 import { findProgram } from './find.ts'
-import { linkAtStart } from './flow.ts'
+import { linkAtStart, stopCommand } from './flow.ts'
 import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
 import { openLink, tidyOpened } from './open.ts'
@@ -223,15 +223,21 @@ function isConnector(pid: number): boolean {
 
 if (command === 'stop') {
   const pid = notedPid()
-  if (pid === undefined || !(await onPort()) || !isConnector(pid)) {
+  const there = await onPort()
+  if (pid === undefined || !there || !isConnector(pid)) {
     console.log(note(out, 'info', 'Sprawniej connector isn’t running.'))
+    process.exit(0)
+  }
+  // asked for one address: a connector for another one is left running
+  if (app.href !== APP && there !== 'ours') {
+    console.log(note(out, 'info', `The connector on port ${port} is for another address of Sprawniej, so it keeps running. Run “${stopCommand({ app: APP, port, defaultApp: APP, defaultPort: PORT })}” to stop it.`))
     process.exit(0)
   }
   // it ends cleanly, so what started it at login doesn't start it again before the next login
   process.kill(pid, 'SIGTERM')
   for (let i = 0; i < 60 && (await onPort()); i++) await Bun.sleep(50)
   const atLogin = readSettings()?.atLogin
-  console.log(note(out, 'ok', `Sprawniej connector is stopped.${atLogin ? ` ${out.dim('It starts again when you log in.')}` : ''}`))
+  console.log(note(out, 'ok', `Sprawniej connector${app.href !== APP && there === 'ours' ? ` for ${app.href}` : ''} is stopped.${atLogin ? ` ${out.dim('It starts again when you log in.')}` : ''}`))
   process.exit(0)
 }
 
@@ -283,11 +289,13 @@ if (command === 'serve') {
   /** a link for the connector running here; the code goes in the file it reads */
   const connectBrowser = (): string => {
     const { code, short } = pairings.newCodes(login)
-    app.hash = `#/connect/${port}/${code}`
+    // on a copy: the address itself stays as it was given (the stop hint repeats it)
+    const link = new URL(app)
+    link.hash = `#/connect/${port}/${code}`
     // the app looks for a typed code only on the connector's own port
     const typed = port === PORT ? `\n  ${out.dim('or type')}  ${out.bold(out.cyan(showShortCode(short)))}  ${out.dim('where Sprawniej asks for a code')}` : ''
-    console.log(`\n  Connect a browser as ${out.bold(`@${login}`)}. ${out.dim('It works once, for 10 minutes.')}\n\n  ${out.dim('open   ')}  ${out.cyan(app.href)}${typed}\n`)
-    if (open) openLink(app.href)
+    console.log(`\n  Connect a browser as ${out.bold(`@${login}`)}. ${out.dim('It works once, for 10 minutes.')}\n\n  ${out.dim('open   ')}  ${out.cyan(link.href)}${typed}\n`)
+    if (open) openLink(link.href)
     return code
   }
 
@@ -299,7 +307,7 @@ if (command === 'serve') {
     if (canAsk) {
       console.log(out.dim('Waiting for the browser. Press Enter for a new link, or Ctrl+C to close this.'))
       // only when this closes: the connector itself goes on
-      process.on('exit', () => console.log(`\n${out.dim('The connector goes on in the background. To stop it, run')} ${out.cyan(`gh sprawniej stop${port !== PORT ? ` --port ${port}` : ''}`)}${out.dim('.')}`))
+      process.on('exit', () => console.log(`\n${out.dim('The connector goes on in the background. To stop it, run')} ${out.cyan(stopCommand({ app: app.href, port, defaultApp: APP, defaultPort: PORT }))}${out.dim('.')}`))
       process.stdin.on('data', () => {
         if (code) pairings.dropCode(code)
         code = connectBrowser()
@@ -349,7 +357,7 @@ if (command === 'serve') {
 
   const there = await onPort()
   if (there === 'other')
-    fail(`A connector for another address of Sprawniej runs on port ${port}. Stop it with “gh sprawniej stop${port !== PORT ? ` --port ${port}` : ''}”, then run this again.`)
+    fail(`A connector for another address of Sprawniej runs on port ${port}. Stop it with “${stopCommand({ app: APP, port, defaultApp: APP, defaultPort: PORT })}”, then run this again.`)
   const shown = app.href !== APP ? ` for ${out.cyan(app.href)}` : ''
   if (there === 'ours') {
     const where = settings?.atLogin ? 'it starts by itself when you log in' : 'in the background'
