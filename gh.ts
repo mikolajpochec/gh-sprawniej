@@ -12,16 +12,27 @@ export const REMEMBER = 60_000
 // a key in the environment would win over the accounts gh is signed in to, and could belong to someone else
 const { GH_TOKEN: _a, GITHUB_TOKEN: _b, ...env } = process.env
 
+/** the GitHub CLI isn't on this computer */
+export class GhMissing extends Error {
+  constructor() {
+    super('The GitHub CLI (gh) isn’t installed.')
+  }
+}
+
 /** gh says where it is when it starts an extension (GH_PATH); otherwise it is looked for on the PATH */
 function where(): string {
   const told = process.env.GH_PATH
   const found = told && isAbsolute(told) ? told : findProgram('gh')
-  if (!found) throw new Error('The GitHub CLI (gh) isn’t installed.')
+  if (!found) throw new GhMissing()
   return found
 }
 
 async function gh(...args: string[]): Promise<string> {
-  const { stdout } = await run(where(), args, { env, timeout: 15_000 })
+  const program = where()
+  const { stdout } = await run(program, args, { env, timeout: 15_000 }).catch((e: { code?: unknown }) => {
+    // there a moment ago, gone now
+    throw e.code === 'ENOENT' ? new GhMissing() : e
+  })
   const out = stdout.trim()
   if (!out) throw new Error('gh gave no answer')
   return out

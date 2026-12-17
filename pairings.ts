@@ -1,6 +1,6 @@
 /**
  * Which browsers may use the connector. A browser is let in once, with a short-lived code from the link the connector
- * opens, and gets a long random secret of its own that it signs requests with (protocol.ts). Both are kept in one
+ * opens, and gets a long random secret of its own that its requests are sealed with (protocol.ts). Both are kept in one
  * file only the person can read, so `gh sprawniej forget` ends them even while the connector runs.
  */
 import { createHash, randomBytes } from 'node:crypto'
@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto'
 export interface Pairing {
   /** keyId of the secret */
   id: string
-  /** the secret, to check signatures with */
+  /** the secret, to open requests with */
   key: string
   /** the GitHub account it was connected as: it stays this one even when `gh auth switch` picks another */
   login: string
@@ -28,6 +28,8 @@ export interface State {
 export interface Store {
   load: () => State
   save: (s: State) => void
+  /** runs `fn` while no other program changes the file (the connector and `gh sprawniej forget` may run at once) */
+  lock?: <T>(fn: () => T) => T
 }
 
 export const CODE_LASTS = 10 * 60_000
@@ -47,6 +49,10 @@ export class Pairings {
     this.now = now
   }
 
+  private locked<T>(fn: () => T): T {
+    return this.store.lock ? this.store.lock(fn) : fn()
+  }
+
   /** the file, without browsers that weren't used for too long */
   private state(): State {
     const s = this.store.load()
@@ -58,13 +64,13 @@ export class Pairings {
   }
 
   get count(): number {
-    return this.state().browsers.length
+    return this.locked(() => this.state().browsers.length)
   }
 
   /** a new code that connects a browser as `login`; the one before stops working */
   newCode(login: string): string {
     const code = randomBytes(16).toString('base64url')
-    this.store.save({ ...this.state(), code: { hash: hashOf(code), login, until: this.now() + CODE_LASTS } })
+    this.locked(() => this.store.save({ ...this.state(), code: { hash: hashOf(code), login, until: this.now() + CODE_LASTS } }))
     return code
   }
 
@@ -73,37 +79,45 @@ export class Pairings {
    * and a limit would only let anything on this computer stop people from connecting.
    */
   useCode(code: string): string | null {
-    const s = this.state()
-    const c = s.code
-    if (!c || this.now() > c.until || hashOf(code) !== c.hash) return null
-    this.store.save({ browsers: s.browsers })
-    return c.login
+    return this.locked(() => {
+      const s = this.state()
+      const c = s.code
+      if (!c || this.now() > c.until || hashOf(code) !== c.hash) return null
+      this.store.save({ browsers: s.browsers })
+      return c.login
+    })
   }
 
   /** let a browser in; returns its secret */
   add(login: string, origin: string): string {
     const secret = randomBytes(32).toString('base64url')
     const at = new Date(this.now()).toISOString()
-    const s = this.state()
-    this.store.save({ ...s, browsers: [...s.browsers, { id: idOf(secret), key: secret, login, origin, at, used: at }] })
+    this.locked(() => {
+      const s = this.state()
+      this.store.save({ ...s, browsers: [...s.browsers, { id: idOf(secret), key: secret, login, origin, at, used: at }] })
+    })
     return secret
   }
 
   find(id: string, origin: string): Pairing | undefined {
-    return this.state().browsers.find((p) => p.id === id && p.origin === origin)
+    return this.locked(() => this.state().browsers.find((p) => p.id === id && p.origin === origin))
   }
 
   /** note that it was used, so it doesn't expire */
   touch(id: string): void {
-    const s = this.state()
-    const p = s.browsers.find((x) => x.id === id)
-    if (!p || this.now() - Date.parse(p.used) < HOUR) return
-    const used = new Date(this.now()).toISOString()
-    this.store.save({ ...s, browsers: s.browsers.map((x) => (x.id === id ? { ...x, used } : x)) })
+    this.locked(() => {
+      const s = this.state()
+      const p = s.browsers.find((x) => x.id === id)
+      if (!p || this.now() - Date.parse(p.used) < HOUR) return
+      const used = new Date(this.now()).toISOString()
+      this.store.save({ ...s, browsers: s.browsers.map((x) => (x.id === id ? { ...x, used } : x)) })
+    })
   }
 
   remove(id: string): void {
-    const s = this.state()
-    this.store.save({ ...s, browsers: s.browsers.filter((p) => p.id !== id) })
+    this.locked(() => {
+      const s = this.state()
+      this.store.save({ ...s, browsers: s.browsers.filter((p) => p.id !== id) })
+    })
   }
 }

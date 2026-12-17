@@ -27,7 +27,6 @@ type V = (v: unknown) => boolean
 
 const str: V = (v) => typeof v === 'string'
 const bool: V = (v) => typeof v === 'boolean'
-const int: V = (v) => Number.isSafeInteger(v)
 const is =
   (x: unknown): V =>
   (v) =>
@@ -55,12 +54,24 @@ const list =
   (v) =>
     Array.isArray(v) && v.length <= max && v.every(each)
 
-/** a file's place in a workspace: plain names only, never GitHub's own folder */
+/** characters some file systems leave out of a name, so `.g<this>it` would be read as `.git` there */
+// each listed on its own on purpose: none of them is meant to combine with what comes before
+// oxlint-disable-next-line no-misleading-character-class
+const IGNORED = /[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0]/
+
+/**
+ * A name git, GitHub or a computer could take for one of their own: `.git`, `.github`, git's setting files
+ * (`.gitmodules`, ...), Windows' short names (`GIT~1`), and names that end in a dot or a space (Windows drops those).
+ */
+export function reserved(name: string): boolean {
+  return name.toLowerCase().startsWith('.git') || /~\d+$/.test(name) || /[. ]$/.test(name) || IGNORED.test(name)
+}
+
+/** a file's place in a workspace: plain names only, never GitHub's or git's own */
 const filePath: V = (v) => {
   if (typeof v !== 'string' || !v || v.startsWith('/') || /[\\\0]/.test(v)) return false
-  const parts = v.split('/')
   // anywhere: a folder from deeper down can become the top of a later save (as base_tree)
-  return parts.every((p) => p !== '' && p !== '.' && p !== '..' && !['.github', '.git'].includes(p.toLowerCase()))
+  return v.split('/').every((p) => p !== '' && p !== '.' && p !== '..' && !reserved(p))
 }
 /** a file (never a folder or a link), given as text or as a blob already uploaded, or removed (sha null) */
 const treeEntry: V = (v) => {
@@ -80,7 +91,7 @@ function graphql(b: unknown): Body | null {
   const o = exact(b, { query: str, variables: (v) => !!v && typeof v === 'object' })
   if (!o) return null
   const q = o.query as string
-  const vars = BLOBS.test(q) ? exact(o.variables, { owner: name, name }) : q === HISTORY ? exact(o.variables, { owner: name, name, path: filePath, first: int }) : null
+  const vars = BLOBS.test(q) ? exact(o.variables, { owner: name, name }) : q === HISTORY ? exact(o.variables, { owner: name, name, path: filePath, first: is(100) }) : null
   return vars ? o : null
 }
 
@@ -91,6 +102,8 @@ const ORG = `/orgs/${N}`
 interface Route {
   method: string
   path: string
+  /** what may follow `?`: exactly these keys, each once, each value as given */
+  query?: Record<string, RegExp>
   /** the body it must have; no `body` = none at all */
   body?: (b: unknown) => Body | null
   checks?: (m: string[], b: Body | undefined) => Check[]
@@ -102,13 +115,24 @@ const readable = (m: string[]): Check[] => [{ kind: 'readable', repo: repoOf(m) 
 const NEW_REPO = (b: unknown) =>
   exact(b, { name: str, private: is(true) }, { description: str, has_issues: bool, has_wiki: bool, has_projects: bool, auto_init: bool })
 
+const SHA = '[0-9a-f]{40}'
+const HUNDRED = { per_page: /^100$/ }
+const PAGE = /^[1-9]\d{0,3}$/
+
 const LIST: Route[] = [
-  ...['/user', '/user/(?:repos|orgs|repository_invitations)', `/users/${N}`, REPO].map((path) => ({ method: 'GET', path })),
-  ...[`${REPO}/(?:assignees|invitations)`, `${REPO}/compare/[^/]+`, `${REPO}/git/ref/heads/.+`, `${REPO}/git/(?:commits|trees|blobs)/[^/]+`].map((path) => ({
-    method: 'GET',
-    path,
-    checks: readable,
-  })),
+  { method: 'GET', path: '/user' },
+  { method: 'GET', path: `/users/${N}` },
+  { method: 'GET', path: REPO },
+  { method: 'GET', path: '/user/repos', query: { ...HUNDRED, page: PAGE, sort: /^updated$/, affiliation: /^owner,collaborator,organization_member$/ } },
+  { method: 'GET', path: '/user/(?:orgs|repository_invitations)', query: HUNDRED },
+  // who has access: only for a workspace
+  { method: 'GET', path: `${REPO}/assignees`, query: { ...HUNDRED, page: PAGE }, checks: workspace },
+  { method: 'GET', path: `${REPO}/invitations`, query: HUNDRED, checks: workspace },
+  // a branch, also in a repository with nothing in it yet (a workspace being created)
+  { method: 'GET', path: `${REPO}/git/ref/heads/.+`, checks: readable },
+  { method: 'GET', path: `${REPO}/compare/${SHA}\\.\\.\\.${SHA}`, query: { per_page: /^300$/ }, checks: workspace },
+  { method: 'GET', path: `${REPO}/git/trees/${SHA}`, query: { recursive: /^1$/ }, checks: workspace },
+  { method: 'GET', path: `${REPO}/git/(?:commits|blobs)/${SHA}`, checks: workspace },
 
   {
     method: 'POST',
@@ -123,7 +147,7 @@ const LIST: Route[] = [
   { method: 'POST', path: `${ORG}/repos`, body: NEW_REPO },
   { method: 'POST', path: `${REPO}/git/blobs`, body: (b) => exact(b, { content: str, encoding: (v) => v === 'utf-8' || v === 'base64' }), checks: workspace },
   { method: 'POST', path: `${REPO}/git/trees`, body: (b) => exact(b, { tree: list(treeEntry) }, { base_tree: sha }), checks: workspace },
-  { method: 'POST', path: `${REPO}/git/commits`, body: (b) => exact(b, { message: str, tree: sha, parents: list(sha, 2), author: person, committer: person }), checks: workspace },
+  { method: 'POST', path: `${REPO}/git/commits`, body: (b) => exact(b, { message: str, tree: sha, parents: (v) => Array.isArray(v) && v.length === 1 && sha(v[0]), author: person, committer: person }), checks: workspace },
 
   { method: 'PUT', path: `${REPO}/collaborators/${N}`, body: (b) => exact(b, { permission: is('push') }), checks: workspace },
   // the first file of a new workspace; every later save goes through git/trees
@@ -144,15 +168,26 @@ const LIST: Route[] = [
 ]
 const ROUTES = LIST.map((r) => ({ ...r, re: new RegExp(`^${r.path}$`) }))
 
-/** GET may ask for pages, sorting and the like; nothing else carries anything in its address */
-const QUERY = new Set(['per_page', 'page', 'sort', 'affiliation', 'recursive'])
+/** the part after `?` is exactly what the route allows */
+function queryFits(query: string | null, allowed: Record<string, RegExp> | undefined): boolean {
+  if (query === null) return !allowed
+  if (!allowed || !/^[\w=&,.-]+$/.test(query)) return false
+  const pairs = query.split('&').map((p) => p.split('='))
+  const keys = pairs.map(([k]) => k)
+  return (
+    pairs.every((p) => p.length === 2 && Object.hasOwn(allowed, p[0]) && allowed[p[0]].test(p[1])) &&
+    new Set(keys).size === keys.length &&
+    keys.length === Object.keys(allowed).length
+  )
+}
 
 /** what to do with a request: pass it (after the checks), or refuse it (null) */
 export function allow(method: string, path: string, body?: string): Pass | null {
   if (!/^\/[^/\\]/.test(path)) return null
   const q = path.indexOf('?')
   const where = q < 0 ? path : path.slice(0, q)
-  if (q >= 0 && (method !== 'GET' || ![...new URLSearchParams(path.slice(q + 1)).keys()].every((k) => QUERY.has(k)))) return null
+  const query = q < 0 ? null : path.slice(q + 1)
+  if (query !== null && method !== 'GET') return null
   // the address as GitHub reads it must be the one checked here: nothing hidden in it
   let plain: string
   try {
@@ -167,6 +202,7 @@ export function allow(method: string, path: string, body?: string): Pass | null 
   for (const r of ROUTES) {
     const m = r.method === method ? r.re.exec(where) : null
     if (!m) continue
+    if (!queryFits(query, r.query)) return null
     let checked: Body | undefined
     if (r.body) {
       let parsed: unknown

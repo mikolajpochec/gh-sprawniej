@@ -1,33 +1,27 @@
 /**
  * How the Sprawniej page and the connector trust each other. The secret from pairing never travels again.
  * 1. Hello: the page names its pairing (a hash of the secret) and a nonce; the connector answers with the id of this
- *    start of it (`boot`), signed with the secret. Until a hello checks out, the page sends nothing else, so a program
- *    that took the port while the connector was off only ever hears hellos.
- * 2. Each request is signed with a key for this start only (`sessionKey`), with its time, a nonce, and everything
- *    GitHub gets: method, address, the headers passed on, the body. Each answer is signed back.
- * A signature made for an earlier start is worthless after a restart.
+ *    start of it (`boot`), signed with the secret.
+ * 2. Every request after that is sealed (AES-GCM) with a key for this start only (`sessionKey`): its time, method,
+ *    address, headers and body, all of it. It goes to one address (`SEALED_PATH`), so a program holding the port while
+ *    the connector is off learns nothing from it. Each answer is sealed back for that request.
+ * A request sealed for an earlier start can't be opened after a restart.
  * Web Crypto only, so the page (src/github/connector.ts) and the connector share this file.
  */
 
 export const DEFAULT_PORT = 47615
-/** the request's signature on the way there, the reason for a refusal on the way back */
+/** which pairing and nonce, on the way there; the reason for a refusal nobody can seal, on the way back */
 export const CONNECTOR_HEADER = 'X-Sprawniej-Connector'
-/** the answer's signature */
+/** the hello's signature */
 export const PROOF_HEADER = 'X-Sprawniej-Proof'
-/** request headers passed on to GitHub, signed together with the request */
-export const SENT_HEADERS = ['accept', 'content-type', 'if-none-match', 'x-github-api-version']
-/** answer headers the page reads, signed together with the answer */
-export const SIGNED_HEADERS = ['content-type', 'etag', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'x-oauth-scopes', 'x-accepted-oauth-scopes', 'x-sprawniej-connector']
+/** where every sealed request goes */
+export const SEALED_PATH = '/r'
+/** request headers passed on to GitHub; the connector sets every other one itself */
+export const SENT_HEADERS = ['if-none-match']
+/** answer headers the page reads, sealed together with the answer */
+export const ANSWER_HEADERS = ['content-type', 'etag', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'x-oauth-scopes', 'x-accepted-oauth-scopes', 'x-sprawniej-connector']
 /** how far a request's time may be from the connector's clock (both run on one computer) */
 export const WINDOW = 60_000
-
-export interface Signature {
-  /** which pairing: a hash of its secret, so the secret itself isn't sent */
-  id: string
-  at: number
-  nonce: string
-  mac: string
-}
 
 const text = new TextEncoder()
 
@@ -49,7 +43,7 @@ export async function keyId(secret: string): Promise<string> {
 
 export const newNonce = () => b64url(crypto.getRandomValues(new Uint8Array(16)).buffer)
 
-/** the key requests and answers are signed with, for one start of the connector */
+/** the key requests and answers are sealed with, for one start of the connector */
 export const sessionKey = (secret: string, boot: string) => mac(secret, `sprawniej-session\n${boot}`)
 
 /** the connector's signature on its hello answer */
@@ -63,25 +57,89 @@ export interface Asked {
   headers?: ConstructorParameters<typeof Headers>[0]
 }
 
-/** the header value for a request, and its nonce (the answer must be signed for that nonce) */
-export async function signRequest(secret: string, boot: string, req: Asked, at = Date.now(), nonce = newNonce()): Promise<{ header: string; nonce: string }> {
-  return { header: [await keyId(secret), at, nonce, await requestMac(await sessionKey(secret, boot), at, nonce, req)].join('.'), nonce }
+/** a request as the connector opened it */
+export interface Opened {
+  at: number
+  method: string
+  path: string
+  headers: Record<string, string>
+  body?: string
 }
 
-export function readSignature(header: string): Signature | null {
-  const m = /^([0-9a-f]{32})\.(\d{1,15})\.([\w-]{1,64})\.([\w-]{43})$/.exec(header)
-  return m ? { id: m[1], at: Number(m[2]), nonce: m[3], mac: m[4] } : null
+const seals = new Map<string, Promise<CryptoKey>>()
+function sealKey(session: string): Promise<CryptoKey> {
+  let k = seals.get(session)
+  if (!k)
+    seals.set(
+      session,
+      (k = (async () => {
+        const raw = await crypto.subtle.sign('HMAC', await hmacKey(session), text.encode('sprawniej-seal'))
+        return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt'])
+      })()),
+    )
+  return k
 }
 
-export async function requestMac(key: string, at: number, nonce: string, req: Asked): Promise<string> {
+type Way = 'request' | 'answer'
+/** one way, one pairing, one nonce: never the same twice under one key */
+async function aes(way: Way, id: string, nonce: string) {
+  const iv = new Uint8Array(await crypto.subtle.digest('SHA-256', text.encode(`sprawniej-${way}\n${nonce}`))).slice(0, 12)
+  return { name: 'AES-GCM', iv, additionalData: text.encode(`sprawniej-${way}\n${id}\n${nonce}`) }
+}
+async function seal(session: string, way: Way, id: string, nonce: string, meta: object, body?: Uint8Array): Promise<Uint8Array> {
+  const m = text.encode(JSON.stringify(meta))
+  const plain = new Uint8Array(m.length + 1 + (body?.length ?? 0))
+  plain.set(m)
+  plain[m.length] = 10
+  if (body) plain.set(body, m.length + 1)
+  return new Uint8Array(await crypto.subtle.encrypt(await aes(way, id, nonce), await sealKey(session), plain))
+}
+async function unseal(session: string, way: Way, id: string, nonce: string, sealed: Uint8Array): Promise<{ meta: Record<string, unknown>; body: Uint8Array } | null> {
+  try {
+    const plain = new Uint8Array(await crypto.subtle.decrypt(await aes(way, id, nonce), await sealKey(session), sealed as Uint8Array<ArrayBuffer>))
+    const end = plain.indexOf(10)
+    if (end < 0) return null
+    const meta: unknown = JSON.parse(new TextDecoder().decode(plain.subarray(0, end)))
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null
+    return { meta: meta as Record<string, unknown>, body: plain.slice(end + 1) }
+  } catch {
+    return null
+  }
+}
+const stringsOnly = (v: unknown, names: string[]): v is Record<string, string> =>
+  !!v && typeof v === 'object' && !Array.isArray(v) && Object.entries(v).every(([k, x]) => names.includes(k) && typeof x === 'string')
+
+/** a request sealed for one start of the connector: the header names the pairing and nonce, the body is all the rest */
+export async function sealRequest(secret: string, boot: string, req: Asked, at = Date.now(), nonce = newNonce()): Promise<{ header: string; nonce: string; body: Uint8Array }> {
+  const id = await keyId(secret)
   const h = new Headers(req.headers)
-  const sent = SENT_HEADERS.map((n) => `${n}:${h.get(n) ?? ''}`)
-  return mac(key, ['sprawniej-request', at, nonce, req.method.toUpperCase(), req.path, ...sent, await sha256(req.body ?? '')].join('\n'))
+  const headers = Object.fromEntries(SENT_HEADERS.filter((n) => h.has(n)).map((n) => [n, h.get(n)!]))
+  const meta = { at, method: req.method.toUpperCase(), path: req.path, headers, hasBody: req.body !== undefined }
+  const body = await seal(await sessionKey(secret, boot), 'request', id, nonce, meta, req.body === undefined ? undefined : text.encode(req.body))
+  return { header: `${id}.${nonce}`, nonce, body }
 }
 
-export async function answerMac(key: string, nonce: string, status: number, headers: Headers, body: Uint8Array): Promise<string> {
-  const shown = SIGNED_HEADERS.map((h) => `${h}:${headers.get(h) ?? ''}`)
-  return mac(key, ['sprawniej-answer', nonce, status, ...shown, await sha256(body)].join('\n'))
+/** the request, or null when it wasn't sealed with this key for this pairing and nonce, or was changed on the way */
+export async function openRequest(session: string, id: string, nonce: string, sealed: Uint8Array): Promise<Opened | null> {
+  const o = await unseal(session, 'request', id, nonce, sealed)
+  if (!o) return null
+  const { at, method, path, headers, hasBody } = o.meta
+  if (!Number.isSafeInteger(at) || typeof method !== 'string' || typeof path !== 'string' || !path.startsWith('/') || !stringsOnly(headers, SENT_HEADERS) || typeof hasBody !== 'boolean') return null
+  return { at: at as number, method, path, headers, ...(hasBody && { body: new TextDecoder().decode(o.body) }) }
+}
+
+/** an answer, sealed for the request it answers */
+export function sealAnswer(session: string, id: string, nonce: string, status: number, headers: Headers, body: Uint8Array): Promise<Uint8Array> {
+  const shown = Object.fromEntries(ANSWER_HEADERS.filter((n) => headers.has(n)).map((n) => [n, headers.get(n)!]))
+  return seal(session, 'answer', id, nonce, { status, headers: shown }, body)
+}
+
+export async function openAnswer(session: string, id: string, nonce: string, sealed: Uint8Array): Promise<{ status: number; headers: Headers; body: Uint8Array } | null> {
+  const o = await unseal(session, 'answer', id, nonce, sealed)
+  if (!o) return null
+  const { status, headers } = o.meta
+  if (!Number.isInteger(status) || (status as number) < 200 || (status as number) > 599 || !stringsOnly(headers, ANSWER_HEADERS)) return null
+  return { status: status as number, headers: new Headers(headers), body: o.body }
 }
 
 /** compares two signatures in the same time whatever they hold */
@@ -92,8 +150,8 @@ export function sameMac(a: string, b: string): boolean {
   return diff === 0
 }
 
-/** a hello's header: `<pairing id>.<nonce>` */
-export function readHello(header: string): { id: string; nonce: string } | null {
+/** a hello's or a sealed request's header: `<pairing id>.<nonce>` */
+export function readTag(header: string): { id: string; nonce: string } | null {
   const m = /^([0-9a-f]{32})\.([\w-]{1,64})$/.exec(header)
   return m ? { id: m[1], nonce: m[2] } : null
 }

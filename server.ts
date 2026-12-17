@@ -1,7 +1,7 @@
 /** The connector's answers to the Sprawniej page: who may ask, and passing requests on to GitHub with gh's key. */
 import type { Pairings } from './pairings.ts'
-import { answerMac, CONNECTOR_HEADER, helloMac, keyId, newNonce, PROOF_HEADER, readHello, readSignature, requestMac, sameMac, SENT_HEADERS, sessionKey, SIGNED_HEADERS, WINDOW } from './protocol.ts'
-import { allow, type Check } from './rules.ts'
+import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, keyId, newNonce, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, WINDOW } from './protocol.ts'
+import { allow, reserved, type Check } from './rules.ts'
 
 export interface Gh {
   /** the account gh uses now; throws when gh is signed out */
@@ -22,27 +22,29 @@ export interface Options {
   onPair?: (login: string) => void
 }
 
-/** request headers passed on to GitHub: only these, and they are signed */
-const SENT = SENT_HEADERS
 /** GitHub's answer: the headers the page reads (src/github/api.ts) */
-const SHOWN = SIGNED_HEADERS.filter((h) => h !== CONNECTOR_HEADER.toLowerCase())
+const SHOWN = ANSWER_HEADERS.filter((h) => h !== CONNECTOR_HEADER.toLowerCase())
+/** connecting sends a code, nothing more */
+const SMALL = 4096
 
 const TIMEOUT = 60_000
 /** a workspace stays known for this long, so a save doesn't ask GitHub again */
 const KNOWN = 10 * 60_000
 
-type Refusal = 'not-paired' | 'hello' | 'gh-signed-out' | 'refused' | 'unreachable'
-const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'gh-signed-out': 401, refused: 403, unreachable: 502 }
+type Refusal = 'not-paired' | 'hello' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'unreachable'
+const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, unreachable: 502 }
 
 const text = new TextEncoder()
 
 /**
- * GitHub's short-lived clone key would let the page copy a repository from anywhere: taken out wherever it is,
- * whatever the answer says it is. An answer that names it and can't be read is not passed on (null).
+ * GitHub's short-lived clone key would let the page copy a repository from anywhere: taken out wherever it is as a
+ * key, whatever the answer says it is. Text that only mentions it stays. An answer that may name it and can't be
+ * read is not passed on (null).
  */
 export function withoutCloneKey(body: Uint8Array): Uint8Array | null {
   const raw = new TextDecoder().decode(body)
-  if (!raw.includes('temp_clone_token')) return body
+  // JSON can also write the name with escapes
+  if (!raw.includes('temp_clone_token') && !raw.includes('\\u')) return body
   const drop = (v: unknown): void => {
     if (Array.isArray(v)) v.forEach(drop)
     else if (v && typeof v === 'object') {
@@ -53,17 +55,16 @@ export function withoutCloneKey(body: Uint8Array): Uint8Array | null {
   try {
     const data: unknown = JSON.parse(raw)
     drop(data)
-    const out = JSON.stringify(data)
-    return out.includes('temp_clone_token') ? null : text.encode(out)
+    return text.encode(JSON.stringify(data))
   } catch {
-    return null
+    return raw.includes('temp_clone_token') ? null : body
   }
 }
 
 export function connector(o: Options): (req: Request) => Promise<Response> {
   const upstream = o.upstream ?? 'https://api.github.com'
   const hosts = [`127.0.0.1:${o.port}`, `localhost:${o.port}`]
-  /** this start of the connector: signatures made for another one are worthless */
+  /** this start of the connector: requests sealed for another one can't be opened */
   const boot = newNonce()
   const sessions = new Map<string, Promise<string>>()
   const session = (id: string, secret: string) => {
@@ -71,17 +72,20 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
     if (!k) sessions.set(id, (k = sessionKey(secret, boot)))
     return k
   }
-  /** signatures already used, until they're too old to be used anyway */
+  /** nonces already used, until their requests are too old to be used anyway */
   const used = new Map<string, number>()
   const workspaces = new Map<string, number>()
 
   /** GitHub, with `key`. A workspace that moved answers with its new address: followed by hand, so the key never leaves GitHub */
-  async function github(key: string, method: string, path: string, body?: string, from?: Headers): Promise<Response> {
-    const headers = new Headers({ Authorization: `Bearer ${key}`, 'User-Agent': 'sprawniej-connector', Accept: 'application/vnd.github+json' })
-    for (const h of SENT) if (from?.has(h)) headers.set(h, from.get(h)!)
+  async function github(key: string, method: string, path: string, body?: string, from: Record<string, string> = {}): Promise<Response> {
+    // the headers Sprawniej always sends (src/github/api.ts), whatever the page asks for
+    const headers = new Headers({ Authorization: `Bearer ${key}`, 'User-Agent': 'sprawniej-connector', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' })
+    if (body !== undefined) headers.set('Content-Type', 'application/json')
+    for (const h of SENT_HEADERS) if (from[h]) headers.set(h, from[h])
     let to = upstream + path
     for (let hops = 0; hops < 4; hops++) {
-      const res = await fetch(to, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT) })
+      // the key goes only over checked TLS, whatever the environment says (NODE_TLS_REJECT_UNAUTHORIZED)
+      const res = await fetch(to, { method, headers, body, redirect: 'manual', signal: AbortSignal.timeout(TIMEOUT), tls: { rejectUnauthorized: true } } as RequestInit)
       const next = [301, 302, 307, 308].includes(res.status) ? res.headers.get('location') : null
       if (!next) return res
       to = new URL(next, to).href
@@ -123,7 +127,7 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
           if (!top.ok) return false
           const listed = (await top.json()) as { tree?: { path?: string }[]; truncated?: boolean }
           // a listing cut short could hide it
-          return Array.isArray(listed.tree) && listed.truncated === false && !listed.tree.some((e) => String(e.path).toLowerCase() === '.github')
+          return Array.isArray(listed.tree) && listed.truncated === false && !listed.tree.some((e) => reserved(String(e.path)))
         }
       }
     } catch (e) {
@@ -137,29 +141,32 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
     // only Sprawniej's own page, and only by this computer's own address (a web address can be pointed at 127.0.0.1)
     if (!o.origins.includes(origin) || !hosts.includes(req.headers.get('host') ?? '')) return new Response('Only the Sprawniej page can use this.\n', { status: 403 })
 
-    const cors = { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Expose-Headers': [CONNECTOR_HEADER, PROOF_HEADER, ...SHOWN].join(', ') }
-    /** a refusal nobody signs: the page only ever reads it as "connect again" */
-    const unsigned = (why: Refusal, message: string) => Response.json({ message }, { status: STATUS[why], headers: { ...cors, [CONNECTOR_HEADER]: why } })
+    const cors = { 'Access-Control-Allow-Origin': origin, Vary: 'Origin', 'Access-Control-Expose-Headers': [CONNECTOR_HEADER, PROOF_HEADER].join(', ') }
+    /** a refusal nobody seals: the page only ever reads it as "connect again" or "hello again" */
+    const plain = (why: Refusal, message: string) => Response.json({ message }, { status: STATUS[why], headers: { ...cors, [CONNECTOR_HEADER]: why } })
 
     if (req.method === 'OPTIONS')
       return new Response(null, {
         status: 204,
-        headers: { ...cors, 'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE', 'Access-Control-Allow-Headers': [CONNECTOR_HEADER, ...SENT].join(', '), 'Access-Control-Max-Age': '7200' },
+        headers: { ...cors, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': [CONNECTOR_HEADER, 'Content-Type'].join(', '), 'Access-Control-Max-Age': '7200' },
       })
 
     const url = new URL(req.url)
     if (req.method === 'POST' && url.pathname === '/pair') {
+      // anyone on this computer can ask: a big body is never read
+      const size = Number(req.headers.get('content-length'))
+      if (!req.headers.has('content-length') || !Number.isSafeInteger(size) || size > SMALL) return new Response('Too big.\n', { status: 413, headers: { ...cors, Connection: 'close' } })
       const sent: unknown = await req.json().catch(() => null)
       const code = sent && typeof sent === 'object' ? (sent as { code?: unknown }).code : undefined
       const login = typeof code === 'string' ? o.pairings.useCode(code) : null
-      if (!login) return unsigned('not-paired', 'This link was used already, or it is too old.')
+      if (!login) return plain('not-paired', 'This link was used already, or it is too old.')
       // in at once, before anything else can happen (`gh sprawniej forget` meanwhile takes it out again)
       const secret = o.pairings.add(login, origin)
       try {
         await o.gh.token(login, true)
       } catch {
         o.pairings.remove(await keyId(secret))
-        return unsigned('gh-signed-out', `The GitHub CLI is signed out of @${login}.`)
+        return plain('gh-signed-out', `The GitHub CLI is signed out of @${login}.`)
       }
       o.onPair?.(login)
       return Response.json({ login, secret }, { headers: cors })
@@ -167,44 +174,39 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
 
     if (req.method === 'POST' && url.pathname === '/hello') {
       // which start of the connector this is, signed with the browser's secret: the page sends nothing else before
-      const h = readHello(req.headers.get(CONNECTOR_HEADER) ?? '')
+      const h = readTag(req.headers.get(CONNECTOR_HEADER) ?? '')
       const known = h ? o.pairings.find(h.id, origin) : undefined
-      if (!h || !known) return unsigned('not-paired', 'This browser isn’t connected.')
+      if (!h || !known) return plain('not-paired', 'This browser isn’t connected.')
       return Response.json({ boot }, { headers: { ...cors, [PROOF_HEADER]: await helloMac(known.key, h.nonce, boot) } })
     }
 
-    // everything else is signed for this start of the connector, for this request only
-    const sig = readSignature(req.headers.get(CONNECTOR_HEADER) ?? '')
-    const who = sig ? o.pairings.find(sig.id, origin) : undefined
-    if (!sig || !who) return unsigned('not-paired', 'This browser isn’t connected.')
+    // everything else is sealed for this start of the connector, for this request only
+    const tag = url.pathname === SEALED_PATH && req.method === 'POST' ? readTag(req.headers.get(CONNECTOR_HEADER) ?? '') : null
+    const who = tag ? o.pairings.find(tag.id, origin) : undefined
+    if (!tag || !who) return plain('not-paired', 'This browser isn’t connected.')
     // read only for a browser it knows
-    const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text()
-    const signing = await session(who.id, who.key)
-    const good = sameMac(sig.mac, await requestMac(signing, sig.at, sig.nonce, { method: req.method, path: url.pathname + url.search, body, headers: req.headers }))
+    const sealing = await session(who.id, who.key)
+    const asked = await openRequest(sealing, who.id, tag.nonce, new Uint8Array(await req.arrayBuffer()))
     // checked and noted in one step, with no waiting in between, so two copies can't both get in
     const now = Date.now()
     for (const [k, until] of used) if (until < now) used.delete(k)
-    const once = `${sig.id}.${sig.nonce}`
-    // signed for an earlier start, too old, or used already: the page signs it again after a new hello
-    if (!good || Math.abs(now - sig.at) > WINDOW || used.has(once)) return unsigned('hello', 'Say hello again.')
-    used.set(once, sig.at + 2 * WINDOW)
+    const once = `${who.id}.${tag.nonce}`
+    // sealed for an earlier start, too old, used already or changed: the page seals it again after a new hello
+    if (!asked || Math.abs(now - asked.at) > WINDOW || used.has(once)) return plain('hello', 'Say hello again.')
+    used.set(once, asked.at + 2 * WINDOW)
     o.pairings.touch(who.id)
 
-    /** every answer from here is signed, so the page knows it came from here */
-    const signed = async (status: number, headers: Headers, payload: Uint8Array | null) => {
-      // Bun would add a type after signing; the page must see what was signed
-      if (payload?.length && !headers.has('content-type')) headers.set('content-type', 'application/octet-stream')
-      headers.set(PROOF_HEADER, await answerMac(signing, sig.nonce, status, headers, payload ?? new Uint8Array()))
-      return new Response(payload, { status, headers })
-    }
-    const no = (why: Refusal, message: string) => signed(STATUS[why], new Headers({ ...cors, 'content-type': 'application/json', [CONNECTOR_HEADER]: why }), text.encode(JSON.stringify({ message })))
+    /** every answer from here is sealed, so only the page can read it, and knows it came from here */
+    const sealed = async (status: number, headers: Headers, payload: Uint8Array | null) =>
+      new Response(await sealAnswer(sealing, who.id, tag.nonce, status, headers, payload ?? new Uint8Array()), { headers: { ...cors, 'Content-Type': 'application/octet-stream' } })
+    const no = (why: Refusal, message: string) => sealed(STATUS[why], new Headers({ 'content-type': 'application/json', [CONNECTOR_HEADER]: why }), text.encode(JSON.stringify({ message })))
 
-    if (req.method === 'POST' && url.pathname === '/unpair') {
+    if (asked.method === 'POST' && asked.path === '/unpair') {
       o.pairings.remove(who.id)
-      return signed(204, new Headers(cors), null)
+      return sealed(204, new Headers(), null)
     }
 
-    const verdict = url.pathname.startsWith('/github/') ? allow(req.method, url.pathname.slice('/github'.length) + url.search, body) : null
+    const verdict = asked.path.startsWith('/github/') ? allow(asked.method, asked.path.slice('/github'.length), asked.body) : null
     if (!verdict) return no('refused', 'The connector doesn’t pass this on.')
 
     /** the checks, then the request itself */
@@ -213,7 +215,7 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
         const ok = await check(c, key)
         if (ok !== true) return ok
       }
-      return github(key, req.method, verdict.path, verdict.body, req.headers)
+      return github(key, asked.method, verdict.path, verdict.body, asked.headers)
     }
     const signedOut = () => no('gh-signed-out', `GitHub doesn’t accept the GitHub CLI’s sign-in for @${who.login} any more.`)
 
@@ -232,13 +234,13 @@ export function connector(o: Options): (req: Request) => Promise<Response> {
         res = await attempt(fresh)
         if (res === 401 || (res instanceof Response && res.status === 401)) return signedOut()
       }
-      if (res === false) return no('refused', 'The connector only does this in Sprawniej workspaces.')
-      const headers = new Headers(cors)
+      if (res === false) return no('not-workspace', 'The connector only does this in Sprawniej workspaces.')
+      const headers = new Headers()
       for (const h of SHOWN) if (res.headers.has(h)) headers.set(h, res.headers.get(h)!)
       const empty = res.status === 204 || res.status === 304
       const payload = empty ? null : withoutCloneKey(new Uint8Array(await res.arrayBuffer()))
       if (!empty && !payload) return no('unreachable', 'GitHub’s answer couldn’t be checked.')
-      return signed(res.status, headers, payload)
+      return sealed(res.status, headers, payload)
     } catch {
       return no('unreachable', 'GitHub can’t be reached right now.')
     }

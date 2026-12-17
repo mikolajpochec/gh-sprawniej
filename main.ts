@@ -1,8 +1,8 @@
 /** `gh sprawniej`: starts the connector and connects a browser to it. */
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { ghCli } from './gh.ts'
+import { GhMissing, ghCli } from './gh.ts'
 import { openLink } from './open.ts'
 import { Pairings } from './pairings.ts'
 import { DEFAULT_PORT as PORT } from './protocol.ts'
@@ -49,7 +49,11 @@ if (values.help) {
   process.exit(0)
 }
 
-const store = fileStore(join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'sprawniej-connector'))
+// a relative one is to be ignored (XDG Base Directory spec), and it would point into whatever folder this was
+const xdg = process.env.XDG_CONFIG_HOME
+const store = fileStore(join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.config'), 'sprawniej-connector'))
+const unsafe = store.problem()
+if (unsafe) fail(unsafe)
 
 if (positionals.length && positionals[0] !== 'forget') fail(HELP)
 
@@ -66,7 +70,11 @@ if (positionals[0] === 'forget') {
   process.exit(0)
 }
 const gh = ghCli()
-const login = await gh.login().catch(() => fail('The GitHub CLI isn’t signed in, or GitHub can’t be reached. Run: gh auth login'))
+const login = await gh
+  .login()
+  .catch((e: unknown) =>
+    fail(e instanceof GhMissing ? 'The GitHub CLI isn’t installed. Get it from https://cli.github.com, then run: gh auth login' : 'The GitHub CLI isn’t signed in, or GitHub can’t be reached. Run: gh auth login'),
+  )
 
 const pairings = new Pairings(store)
 const onPair = (who: string) => console.log(`A browser connected as @${who}.`)
@@ -74,6 +82,8 @@ try {
   Bun.serve({
     hostname: '127.0.0.1',
     port,
+    // never shares the port: a second connector, or anything else on it, means this one doesn't start
+    reusePort: false,
     idleTimeout: 120,
     maxRequestBodySize: BIGGEST,
     development: false,

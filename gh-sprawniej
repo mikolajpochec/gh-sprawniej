@@ -1,16 +1,34 @@
 #!/bin/sh
 # What `gh sprawniej` runs. gh starts it in whatever folder you are in, and Bun would read bunfig.toml, .env and
-# tsconfig.json from there, so it moves to its own folder first and reads none of them.
+# tsconfig.json from there, so it moves to its own folder first and reads none of them. Until then it calls no
+# program by name: one planted in that folder could run if the PATH has "." in it.
 # A released version is one file from build.sh, which doesn't need Bun.
-self=$0
+unset BUN_OPTIONS BUN_BE_BUN NODE_OPTIONS
+case $0 in
+  /*) self=$0 ;;
+  *) self=$PWD/$0 ;;
+esac
+cd / || exit 1
+# only folders named in full: "." or an empty entry would mean whatever folder this is
+path=
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+  case $dir in /*) path=${path:+$path:}$dir ;; esac
+done
+IFS=$old_ifs
+PATH=$path
+export PATH
+hops=0
 while [ -L "$self" ]; do
+  hops=$((hops + 1))
+  [ "$hops" -le 40 ] || { echo "Too many links to $0." >&2; exit 1; }
   link=$(readlink "$self")
   case $link in
     /*) self=$link ;;
-    *) self=$(dirname "$self")/$link ;;
+    *) self=${self%/*}/$link ;;
   esac
 done
-here=$(cd "$(dirname "$self")" && pwd -P) || exit 1
-cd "$here" || exit 1
+cd "${self%/*}" || exit 1
 command -v bun >/dev/null 2>&1 || { echo "This version of the connector needs Bun (https://bun.sh)." >&2; exit 1; }
 exec bun --no-env-file --config=/dev/null ./main.ts "$@"
