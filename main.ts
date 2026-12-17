@@ -30,8 +30,10 @@ const HELP = `Sprawniej connector: use Sprawniej with the GitHub CLI's sign-in, 
   gh sprawniej forget    disconnect every browser
 
   --app <address>        another address of Sprawniej (default ${APP})
-  --port <number>        another port, for a development build of Sprawniej only (default ${PORT})
+  --port <number>        another port, for Sprawniej's development server only (default ${PORT})
   --no-open              only show the link, don't open the browser
+
+To remove it, run "gh sprawniej setup", answer no to starting by itself, then "gh extension remove sprawniej".
 `
 
 function fail(message: string): never {
