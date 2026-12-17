@@ -25,6 +25,8 @@ export interface Plan {
   start: string[][]
   /** run before removing it, to stop it */
   stop: string[][]
+  /** run after removing it, so the computer forgets it too */
+  tidy: string[][]
 }
 
 const xml = (v: string) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;')
@@ -67,10 +69,14 @@ ${Object.entries(s.env)
 `
 }
 
-/** one value for systemd, in quotes: its own `%` and `$` are doubled, and a line break is never allowed */
-function unitValue(v: string): string {
+/**
+ * One value for systemd, in quotes, with its own `%` doubled and a line break never allowed. In a command `$` is
+ * doubled too; an `Environment=` line reads no `$`, so there it stays as it is.
+ */
+function unitValue(v: string, command = true): string {
   if (/[\n\r\0]/.test(v)) throw new Error('A value for the service can’t hold a line break.')
-  return `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%').replace(/\$/g, '$$$$')}"`
+  const quoted = v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')
+  return `"${command ? quoted.replace(/\$/g, '$$$$') : quoted}"`
 }
 
 export function systemdUnit(s: ServiceSpec): string {
@@ -79,9 +85,9 @@ export function systemdUnit(s: ServiceSpec): string {
 Description=Sprawniej connector (gh sprawniej)
 
 [Service]
-ExecStart=${s.program.map(unitValue).join(' ')}
+ExecStart=${s.program.map((v) => unitValue(v)).join(' ')}
 ${Object.entries(s.env)
-  .map(([k, v]) => `Environment=${unitValue(`${k}=${v}`)}`)
+  .map(([k, v]) => `Environment=${unitValue(`${k}=${v}`, false)}`)
   .join('\n')}
 WorkingDirectory=${s.home.replace(/%/g, '%%')}
 Restart=on-failure
@@ -96,7 +102,7 @@ WantedBy=default.target
 export function plan(platform: string, s: ServiceSpec, o: { uid: number; configHome: string }): Plan | null {
   if (platform === 'darwin') {
     const file = `${s.home}/Library/LaunchAgents/${LABEL}.plist`
-    return { file, contents: launchAgent(s), start: [['/bin/launchctl', 'bootstrap', `gui/${o.uid}`, file]], stop: [['/bin/launchctl', 'bootout', `gui/${o.uid}/${LABEL}`]] }
+    return { file, contents: launchAgent(s), start: [['/bin/launchctl', 'bootstrap', `gui/${o.uid}`, file]], stop: [['/bin/launchctl', 'bootout', `gui/${o.uid}/${LABEL}`]], tidy: [] }
   }
   if (platform === 'linux') {
     return {
@@ -107,6 +113,7 @@ export function plan(platform: string, s: ServiceSpec, o: { uid: number; configH
         ['systemctl', '--user', 'enable', '--now', UNIT],
       ],
       stop: [['systemctl', '--user', 'disable', '--now', UNIT]],
+      tidy: [['systemctl', '--user', 'daemon-reload']],
     }
   }
   return null

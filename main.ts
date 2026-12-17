@@ -71,6 +71,8 @@ const port = Number(values.port)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) fail('The port is a number from 1024 to 65535.')
 if (!URL.canParse(values.app) || !/^https?:$/.test(new URL(values.app).protocol)) fail('--app is the address of Sprawniej, like https://example.com/sprawniej/')
 const app = new URL(values.app)
+/** what it was started with differs from the published app's: a development run */
+const development = app.href !== APP || port !== PORT
 // over plain http anyone on the way could change the page, and it would hold your connection
 if (app.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(app.hostname)) fail('--app over http works only for this computer (localhost). Use an https address.')
 
@@ -111,7 +113,8 @@ function loginPlan() {
   // a release is one program; from the source, Bun runs this file
   const compiled = Bun.main.startsWith('/$bunfs/') || /~BUN/.test(Bun.main)
   const ghPath = process.env.GH_PATH && isAbsolute(process.env.GH_PATH) ? process.env.GH_PATH : findProgram('gh')
-  const args = ['serve', ...(values.app !== APP ? ['--app', values.app] : []), ...(port !== PORT ? ['--port', String(port)] : [])]
+  // the address as it was read, so nothing odd in how it was typed ends up in the service
+  const args = ['serve', ...(app.href !== APP ? ['--app', new URL(values.app).href] : []), ...(port !== PORT ? ['--port', String(port)] : [])]
   const env: Record<string, string> = { HOME: homedir(), PATH: [...new Set([...(ghPath ? [dirname(ghPath)] : []), '/usr/bin', '/bin'])].join(':') }
   if (ghPath) env.GH_PATH = ghPath
   if (xdg && isAbsolute(xdg)) env.XDG_CONFIG_HOME = xdg
@@ -122,6 +125,11 @@ function loginPlan() {
 async function runSetup(): Promise<Settings> {
   const p = loginPlan()
   const rl = createInterface({ input: process.stdin, output: process.stdout })
+  // Ctrl+C while it asks: stop, with nothing changed
+  rl.on('SIGINT', () => {
+    console.log('')
+    process.exit(130)
+  })
   try {
     return await setup(p, readSettings() ?? {}, {
       ask: async (q, yes) => {
@@ -149,12 +157,12 @@ if (command === 'setup') {
 
 // ---------- the connector ----------
 
-/** which connector runs now, so a second `gh sprawniej` only makes a link for it */
-const runningFile = join(dir, 'running.json')
+/** which connector runs on this port, so a second `gh sprawniej` only makes a link for it */
+const runningFile = join(dir, `running-${port}.json`)
 function running(): boolean {
   try {
-    const r = JSON.parse(readFileSync(runningFile, 'utf8')) as { pid?: unknown; port?: unknown }
-    if (typeof r.pid !== 'number' || r.port !== port) return false
+    const r = JSON.parse(readFileSync(runningFile, 'utf8')) as { pid?: unknown }
+    if (typeof r.pid !== 'number') return false
     process.kill(r.pid, 0)
     return true
   } catch {
@@ -167,12 +175,15 @@ const pairings = new Pairings(store)
 
 /** start the connector here; false when the port is taken */
 function serve(onPair: (login: string) => void): boolean {
+  const handler = connector({ port, origins: [app.origin], pairings, gh, onPair })
   try {
-    listen(port, connector({ port, origins: [app.origin], pairings, gh, onPair }))
+    listen(port, handler)
   } catch (e) {
     if ((e as { code?: string }).code === 'EADDRINUSE') return false
     fail(String(e))
   }
+  // only now: one that didn't get the port leaves the links of the one that has it
+  handler.started()
   writePrivate(runningFile, JSON.stringify({ pid: process.pid, port }))
   process.on('exit', () => {
     try {
@@ -194,8 +205,8 @@ if (command === 'serve') {
 } else {
   const canAsk = !!process.stdin.isTTY
   let settings = readSettings()
-  // the first time in a terminal: the few questions
-  if (canAsk && settings === null) settings = await runSetup()
+  // the first time in a terminal: the few questions (not for a development run, which would start that at login)
+  if (canAsk && settings === null && !development) settings = await runSetup()
   const open = values.open && settings?.open !== false
 
   const login = await gh
@@ -216,12 +227,11 @@ if (command === 'serve') {
   /** the connector already runs (it started at login, or in another window): connect a browser to it, then end */
   const linkFor = async (): Promise<void> => {
     console.log(settings?.atLogin ? 'Sprawniej connector is running (it starts by itself when you log in).' : 'Sprawniej connector is running in another window.')
+    // run by a script, with a browser connected already: nothing to do
     if (pairings.count && !canAsk) return
-    let code: string | undefined
-    if (pairings.count) console.log('Press Enter for a link to connect another browser, or Ctrl+C to quit.')
-    else code = connectBrowser()
+    let code: string | undefined = connectBrowser()
     if (canAsk) {
-      if (code) console.log('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.')
+      console.log('Waiting for the browser. Press Enter for a new link, or Ctrl+C to quit.')
       process.stdin.on('data', () => {
         if (code) pairings.dropCode(code)
         code = connectBrowser()
@@ -249,12 +259,16 @@ if (command === 'serve') {
   // started at login just now: give it a moment
   for (let i = 0; i < 50 && settings?.atLogin && !running(); i++) await Bun.sleep(100)
 
-  if (running()) await linkFor()
-  else if (serve((who) => console.log(`A browser connected as @${who}.`))) {
+  // this one runs the connector if the port is free (a note of one that ended badly may be left), else makes a link
+  // for the one that runs
+  if (serve((who) => console.log(`A browser connected as @${who}.`))) {
     console.log(`Sprawniej connector is running. Keep this window open, and press Ctrl+C to stop.`)
     if (port !== PORT) console.log(`The published Sprawniej connects only to port ${PORT}. Use this one with a development build.`)
     if (canAsk) console.log('Press Enter to connect another browser.')
-    if (!pairings.count) connectBrowser()
-    if (canAsk) process.stdin.on('data', () => connectBrowser())
-  } else fail(`Port ${port} is taken, maybe by another program. Close it, then run “gh sprawniej” again.`)
+    let code = pairings.count ? undefined : connectBrowser()
+    if (canAsk) process.stdin.on('data', () => (code = connectBrowser()))
+    // its link ends with it
+    process.on('exit', () => code && pairings.dropCode(code))
+  } else if (running()) await linkFor()
+  else fail(`Port ${port} is taken, maybe by another program. Close it, then run “gh sprawniej” again.`)
 }

@@ -79,6 +79,13 @@ export function reserved(name: string): boolean {
   )
 }
 
+/**
+ * What Sprawniej keeps at the top of a workspace (src/data/files.ts, `classify`, and pictures in `assets/`). Nothing
+ * else there is changed through the connector: GitHub, a codespace or a workflow already in the workspace may run it
+ * (`package.json`, `.vscode/`, `Makefile`...). A new folder for the app needs a connector release first.
+ */
+export const OURS = new Set(['sprawniej.json', 'people', 'labels', 'statuses', 'builtin-statuses', 'teams', 'projects', 'views', 'inbox', 'state', 'assets'])
+
 /** a file's place in a workspace: plain names only, never GitHub's or git's own */
 const filePath: V = (v) => {
   if (typeof v !== 'string' || !v || v.startsWith('/') || /[\\\0]/.test(v)) return false
@@ -86,8 +93,14 @@ const filePath: V = (v) => {
   return v.split('/').every((p) => p !== '' && p !== '.' && p !== '..' && !reserved(p))
 }
 /** a file (never a folder or a link), given as text or as a blob already uploaded, or removed (sha null) */
+/** a file Sprawniej saves: `sprawniej.json`, or one inside its own folders */
+const savedPath: V = (v) => {
+  if (!filePath(v)) return false
+  const [top, ...rest] = (v as string).split('/')
+  return top === 'sprawniej.json' ? rest.length === 0 : OURS.has(top) && rest.length > 0
+}
 const treeEntry: V = (v) => {
-  const e = exact(v, { path: filePath, mode: is('100644'), type: is('blob') }, { content: str, sha: (x) => x === null || sha(x) })
+  const e = exact(v, { path: savedPath, mode: is('100644'), type: is('blob') }, { content: str, sha: (x) => x === null || sha(x) })
   return !!e && Object.hasOwn(e, 'content') !== Object.hasOwn(e, 'sha')
 }
 
@@ -124,10 +137,13 @@ interface Route {
 const repoOf = (m: string[], i = 1) => `${m[i]}/${m[i + 1]}`
 const workspace = (m: string[]): Check[] => [{ kind: 'workspace', repo: repoOf(m) }]
 const readable = (m: string[]): Check[] => [{ kind: 'readable', repo: repoOf(m) }]
-/** a name GitHub doesn't give a meaning of its own: the organization's profile (`.github`), a website (`x.github.io`), the account's page (its own name) */
-const repoName = (owner?: string): V => (v) => typeof v === 'string' && !!v && !v.startsWith('.') && !/\.github\.io$/i.test(v) && (!owner || v.toLowerCase() !== owner.toLowerCase())
-const NEW_REPO = (owner?: string) => (b: unknown) =>
-  exact(b, { name: repoName(owner), private: is(true) }, { description: str, has_issues: bool, has_wiki: bool, has_projects: bool, auto_init: bool })
+/**
+ * Only the names Sprawniej gives (src/features/onboarding/repoNames.ts), so never one GitHub gives a meaning of its
+ * own (the organization's profile `.github`, a website `x.github.io`, the account's page), however GitHub reads it.
+ */
+const repoName: V = (v) => typeof v === 'string' && /^workspace-sprawniej-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(v) && v.length <= 100
+const NEW_REPO = (b: unknown) =>
+  exact(b, { name: repoName, private: is(true) }, { description: str, has_issues: bool, has_wiki: bool, has_projects: bool, auto_init: bool })
 
 const SHA = '[0-9a-f]{40}'
 const HUNDRED = { per_page: /^100$/ }
@@ -140,7 +156,8 @@ const LIST: Route[] = [
   { method: 'GET', path: '/user/repos', query: { ...HUNDRED, page: PAGE, sort: /^updated$/, affiliation: /^owner,collaborator,organization_member$/ } },
   { method: 'GET', path: '/user/(?:orgs|repository_invitations)', query: HUNDRED },
   // who has access: only for a workspace
-  { method: 'GET', path: `${REPO}/assignees`, query: { ...HUNDRED, page: PAGE }, checks: workspace },
+  // also before a new workspace's first save
+  { method: 'GET', path: `${REPO}/assignees`, query: { ...HUNDRED, page: PAGE }, checks: readable },
   { method: 'GET', path: `${REPO}/invitations`, query: HUNDRED, checks: workspace },
   // a branch, also in a repository with nothing in it yet (a workspace being created)
   { method: 'GET', path: `${REPO}/git/ref/heads/.+`, checks: readable },
@@ -157,8 +174,8 @@ const LIST: Route[] = [
       return [{ kind: 'workspace', repo: `${v.owner}/${v.name}` }]
     },
   },
-  { method: 'POST', path: '/user/repos', body: NEW_REPO() },
-  { method: 'POST', path: `${ORG}/repos`, body: (b, m) => NEW_REPO(m[1])(b) },
+  { method: 'POST', path: '/user/repos', body: NEW_REPO },
+  { method: 'POST', path: `${ORG}/repos`, body: NEW_REPO },
   { method: 'POST', path: `${REPO}/git/blobs`, body: (b) => exact(b, { content: str, encoding: (v) => v === 'utf-8' || v === 'base64' }), checks: workspace },
   { method: 'POST', path: `${REPO}/git/trees`, body: (b) => exact(b, { tree: list(treeEntry, 50_000) }, { base_tree: sha }), checks: workspace },
   { method: 'POST', path: `${REPO}/git/commits`, body: (b) => exact(b, { message: str, tree: sha, parents: (v) => Array.isArray(v) && v.length === 1 && sha(v[0]), author: person, committer: person }), checks: workspace },

@@ -29,8 +29,7 @@ export async function setup(plan: Plan | null, now: Partial<Settings>, io: Setup
     const want = await io.ask('Start the connector by itself whenever you log in to this computer, so Sprawniej can always save?', now.atLogin ?? true)
     if (want) atLogin = startAtLogin(plan, io)
     else if (io.installed()) {
-      for (const cmd of plan.stop) io.run(cmd)
-      io.remove(plan.file)
+      takeAway(plan, io)
       io.say('It no longer starts by itself.')
     }
   }
@@ -40,15 +39,28 @@ export async function setup(plan: Plan | null, now: Partial<Settings>, io: Setup
   return settings
 }
 
+/** stopped, its file removed, and forgotten by the computer */
+function takeAway(plan: Plan, io: SetupIO) {
+  for (const cmd of plan.stop) io.run(cmd)
+  io.remove(plan.file)
+  for (const cmd of plan.tidy) io.run(cmd)
+}
+
 /** written and started now; false (and nothing left behind) when the computer won't */
 function startAtLogin(plan: Plan, io: SetupIO): boolean {
+  const couldnt = (why: string) => io.say(`The computer couldn’t start it by itself (${why}). Run “gh sprawniej” when you use Sprawniej instead.`)
   // an older one may run: it stops first, and failing to stop what doesn't run is fine
   for (const cmd of plan.stop) io.run(cmd)
-  io.write(plan.file, plan.contents)
+  try {
+    io.write(plan.file, plan.contents)
+  } catch (e) {
+    couldnt((e as Error).message)
+    return false
+  }
   for (const cmd of plan.start) {
     if (io.run(cmd) !== 0) {
-      io.remove(plan.file)
-      io.say(`The computer couldn’t start it by itself (${cmd.join(' ')}). Run “gh sprawniej” when you use Sprawniej instead.`)
+      takeAway(plan, io)
+      couldnt(cmd.join(' '))
       return false
     }
   }

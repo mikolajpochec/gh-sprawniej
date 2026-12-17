@@ -45,6 +45,8 @@ export function fileStore(dir: string, o: { uid?: () => number | null; wait?: nu
   const file = join(dir, 'browsers.json')
   const lock = join(dir, 'lock')
   const owner = join(lock, 'owner')
+  /** held for the moment a left over lock is taken away, so two programs can't both take it */
+  const takeover = join(dir, 'lock.takeover')
   const wait = o.wait ?? 5000
   const uid = o.uid ?? (() => (process.getuid ? process.getuid() : null))
 
@@ -95,6 +97,28 @@ export function fileStore(dir: string, o: { uid?: () => number | null; wait?: nu
     return age > ANCIENT || !Number.isSafeInteger(pid) || pid <= 0 || !running(pid)
   }
 
+  /** take a left over lock away, one program at a time and only if it is still left over then; true when it went */
+  function takeOver(): boolean {
+    try {
+      mkdirSync(takeover, { mode: 0o700 })
+    } catch {
+      // a program that stopped right in here left it
+      try {
+        if (Date.now() - statSync(takeover).mtimeMs > STALE) rmSync(takeover, { recursive: true, force: true })
+      } catch {
+        /* gone already */
+      }
+      return false
+    }
+    try {
+      if (!leftOver()) return false
+      rmSync(lock, { recursive: true, force: true })
+      return true
+    } finally {
+      rmSync(takeover, { recursive: true, force: true })
+    }
+  }
+
   /**
    * One program at a time changes the file. The lock is a folder (made only if it isn't there) naming its program;
    * it is taken over only once that program has ended, and each program lets go only of its own.
@@ -111,10 +135,12 @@ export function fileStore(dir: string, o: { uid?: () => number | null; wait?: nu
         writeFileSync(owner, me, { mode: 0o600, flag: 'wx' })
         break
       } catch (e) {
-        if ((e as { code?: string }).code !== 'EEXIST') throw e
-        if (leftOver()) rmSync(lock, { recursive: true, force: true })
-        else if (waited >= wait) throw new Error(`Another Sprawniej connector is busy with ${file}. Try again in a moment.`)
-        else pause(5)
+        const code = (e as { code?: string }).code
+        // the folder went between making it and naming ourselves in it: try again
+        if (code !== 'EEXIST' && code !== 'ENOENT') throw e
+        if (code === 'EEXIST' && leftOver() && takeOver()) continue
+        if (waited >= wait) throw new Error(`Another Sprawniej connector is busy with ${file}. Try again in a moment.`)
+        pause(5)
       }
     }
     try {
