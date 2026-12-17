@@ -4,6 +4,7 @@
  * file only the person can read, so `gh sprawniej forget` ends them even while the connector runs.
  */
 import { createHash, randomBytes } from 'node:crypto'
+import { newShortCode, readShortCode } from './protocol.ts'
 
 export interface Pairing {
   /** keyId of the secret */
@@ -22,7 +23,13 @@ export interface Pairing {
 export interface State {
   browsers: Pairing[]
   /** the one code that can connect a browser now, and the account it connects as */
-  code?: { hash: string; login: string; until: number }
+  code?: {
+    hash: string
+    login: string
+    until: number
+    /** the short code shown next to the link, to type in instead; gone after SHORT_MISSES wrong tries */
+    short?: { hash: string; misses: number }
+  }
   /** the hash of the last code used, so the program that made it knows a browser connected */
   usedCode?: string
 }
@@ -35,11 +42,14 @@ export interface Store {
 }
 
 export const CODE_LASTS = 10 * 60_000
+/** wrong tries before the short code stops working (the link's code goes on) */
+export const SHORT_MISSES = 10
 export const EXPIRES = 30 * 24 * 60 * 60_000
 
 /** the same as keyId in protocol.ts, without waiting */
 const idOf = (secret: string) => createHash('sha256').update(`sprawniej-pairing\n${secret}`).digest('hex').slice(0, 32)
 const hashOf = (code: string) => createHash('sha256').update(code).digest('hex')
+const shortHashOf = (code: string) => createHash('sha256').update(`sprawniej-short\n${code}`).digest('hex')
 const HOUR = 60 * 60_000
 
 export class Pairings {
@@ -71,9 +81,17 @@ export class Pairings {
 
   /** a new code that connects a browser as `login`; the one before stops working */
   newCode(login: string): string {
+    return this.newCodes(login).code
+  }
+
+  /** the link's code and a short one to type in instead; either connects a browser as `login`, once */
+  newCodes(login: string): { code: string; short: string } {
     const code = randomBytes(16).toString('base64url')
-    this.locked(() => this.store.save({ ...this.state(), code: { hash: hashOf(code), login, until: this.now() + CODE_LASTS } }))
-    return code
+    const short = newShortCode()
+    this.locked(() =>
+      this.store.save({ ...this.state(), code: { hash: hashOf(code), login, until: this.now() + CODE_LASTS, short: { hash: shortHashOf(short), misses: 0 } } }),
+    )
+    return { code, short }
   }
 
   /**
@@ -98,16 +116,25 @@ export class Pairings {
   }
 
   /**
-   * The account this code connects, or null. It works once. Wrong tries don't end it: it is far too long to guess,
-   * and a limit would only let anything on this computer stop people from connecting.
+   * The account this code (the link's, or the short one as typed) connects, or null. It works once, for both.
+   * Wrong tries don't end the link's code: it is far too long to guess, and a limit would only let anything on this
+   * computer stop people from connecting. They end the short one after SHORT_MISSES, as it could be guessed.
    */
   useCode(code: string): string | null {
     return this.locked(() => {
       const s = this.state()
       const c = s.code
-      if (!c || this.now() > c.until || hashOf(code) !== c.hash) return null
-      this.store.save({ browsers: s.browsers, usedCode: c.hash })
-      return c.login
+      if (!c || this.now() > c.until) return null
+      const typed = readShortCode(code)
+      if (hashOf(code) === c.hash || (typed && c.short && shortHashOf(typed) === c.short.hash)) {
+        this.store.save({ browsers: s.browsers, usedCode: c.hash })
+        return c.login
+      }
+      if (c.short) {
+        const misses = c.short.misses + 1
+        this.store.save({ ...s, code: { ...c, short: misses >= SHORT_MISSES ? undefined : { ...c.short, misses } } })
+      }
+      return null
     })
   }
 

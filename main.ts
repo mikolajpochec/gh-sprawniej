@@ -13,7 +13,7 @@ import { GhMissing, ghCli } from './gh.ts'
 import { listen } from './listen.ts'
 import { openLink, tidyOpened } from './open.ts'
 import { Pairings } from './pairings.ts'
-import { DEFAULT_PORT as PORT } from './protocol.ts'
+import { DEFAULT_PORT as PORT, showShortCode } from './protocol.ts'
 import { connector } from './server.ts'
 import { plan, serviceProgram } from './service.ts'
 import { setup, type Settings } from './setup.ts'
@@ -237,9 +237,11 @@ if (command === 'serve') {
 
   /** a link for the connector running here; the code goes in the file it reads */
   const connectBrowser = (): string => {
-    const code = pairings.newCode(login)
+    const { code, short } = pairings.newCodes(login)
     app.hash = `#/connect/${port}/${code}`
-    console.log(`\n  Connect a browser as ${out.bold(`@${login}`)} with this link. ${out.dim('It works once, for 10 minutes.')}\n  ${out.cyan(app.href)}\n`)
+    // the app looks for a typed code only on the connector's own port
+    const typed = port === PORT ? `\n  ${out.dim('or type')}  ${out.bold(out.cyan(showShortCode(short)))}  ${out.dim('where Sprawniej asks for a code')}` : ''
+    console.log(`\n  Connect a browser as ${out.bold(`@${login}`)}. ${out.dim('It works once, for 10 minutes.')}\n\n  ${out.dim('open   ')}  ${out.cyan(app.href)}${typed}\n`)
     if (open) openLink(app.href)
     return code
   }

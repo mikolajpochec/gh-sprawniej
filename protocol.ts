@@ -164,3 +164,31 @@ export function readTag(header: string): { id: string; nonce: string; mac?: stri
 export async function sizeTag(session: string, id: string, nonce: string, size: number): Promise<string> {
   return hex(await crypto.subtle.sign('HMAC', await hmacKey(session), text.encode(`sprawniej-size\n${id}\n${nonce}\n${size}`)))
 }
+
+/**
+ * The short code `gh sprawniej` shows next to its link, to type into Sprawniej instead of opening the link. Letters
+ * and digits that can't be mixed up (Crockford's base 32), 8 of them: 40 bits, and it stops working after a few
+ * wrong tries (pairings.ts).
+ */
+export const SHORT_CODE = { length: 8, alphabet: '0123456789ABCDEFGHJKMNPQRSTVWXYZ' }
+
+/** a new short code, without its dash */
+export function newShortCode(): string {
+  // 32 letters: each byte's last 5 bits pick one evenly
+  return [...crypto.getRandomValues(new Uint8Array(SHORT_CODE.length))].map((b) => SHORT_CODE.alphabet[b & 31]).join('')
+}
+
+/** as people read it: two groups of four */
+export function showShortCode(code: string): string {
+  return `${code.slice(0, 4)}-${code.slice(4)}`
+}
+
+/** what someone typed, as the code it means (any case, spaces and dashes, O for 0, I or L for 1), or null */
+export function readShortCode(typed: string): string | null {
+  const c = typed
+    .replace(/[\s\u2010-\u2015-]/g, '')
+    .toUpperCase()
+    .replace(/O/g, '0')
+    .replace(/[IL]/g, '1')
+  return c.length === SHORT_CODE.length && [...c].every((ch) => SHORT_CODE.alphabet.includes(ch)) ? c : null
+}
