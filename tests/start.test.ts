@@ -389,7 +389,10 @@ describe('starting it', () => {
   })
 
   test('says so when the GitHub CLI isn’t installed, apart from when it is signed out', () => {
-    const missing = start([])
+    // a PATH with no gh on it (computers that build this, like GitHub's runners, often have one in /usr/bin)
+    const nothing = join(root, 'no-programs')
+    mkdirSync(nothing, { recursive: true })
+    const missing = start([], { PATH: nothing })
     expect(missing.stderr.toString()).toContain('isn’t installed')
     expect(missing.stderr.toString()).toContain('https://cli.github.com')
     const out = join(root, 'gh-out')

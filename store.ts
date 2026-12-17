@@ -78,7 +78,7 @@ export function fileStore(dir: string, o: { uid?: () => number | null; wait?: nu
     return null
   }
 
-  /** the lock's holder (`<pid> <token>`), and whether it is left over */
+  /** whether the lock is left over: its holder (`<pid> <token>`) has ended, or nobody was named in it for too long */
   function leftOver(): boolean {
     let age: number
     try {
@@ -93,8 +93,12 @@ export function fileStore(dir: string, o: { uid?: () => number | null; wait?: nu
       // made, but nobody named in it yet
       return age > STALE
     }
-    const pid = Number(held.split(' ')[0])
-    return age > ANCIENT || !Number.isSafeInteger(pid) || pid <= 0 || !running(pid)
+    // the name file is there from the moment it is made, empty or half written until the write lands: the same as no
+    // name yet, so a program in the middle of taking the lock isn't mistaken for one that stopped
+    const named = /^([1-9]\d*) \S+$/.exec(held)
+    if (!named) return age > STALE
+    const pid = Number(named[1])
+    return age > ANCIENT || !Number.isSafeInteger(pid) || !running(pid)
   }
 
   /** take a left over lock away, one program at a time and only if it is still left over then; true when it went */

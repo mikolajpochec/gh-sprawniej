@@ -534,6 +534,29 @@ for (let i = 0; i < 40; i++) p.add('ana', 'o')
     expect(readdirSync(dir).filter((f) => f.startsWith('browsers.json'))).toEqual([])
   })
 
+  test('a lock whose program has made it but not yet written its name in full is waited for, not taken over', () => {
+    // the name file exists from the moment it is made, and is empty (or half written) until the write lands
+    for (const half of ['', '4', '4 ', `${process.pid}`, ' x']) {
+      rmSync(join(dir, 'lock'), { recursive: true, force: true })
+      mkdirSync(join(dir, 'lock'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(dir, 'lock', 'owner'), half, { mode: 0o600 })
+      let took = ''
+      try {
+        new Pairings(fileStore(dir, { wait: 50 })).add('ana', APP)
+        took = 'taken over'
+      } catch (e) {
+        took = (e as Error).message
+      }
+      expect([half, took]).toEqual([half, expect.stringMatching(/busy/)])
+      expect(existsSync(join(dir, 'browsers.json'))).toBe(false)
+    }
+    // still nobody named in full after a while: a program that stopped halfway, so it is taken over
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'lock'), old, old)
+    new Pairings(fileStore(dir, { wait: 50 })).add('ana', APP)
+    expect(existsSync(join(dir, 'browsers.json'))).toBe(true)
+  })
+
   test('a lock held by a program that is still running is never taken over: after a while it says so', () => {
     mkdirSync(join(dir, 'lock'), { recursive: true, mode: 0o700 })
     writeFileSync(join(dir, 'lock', 'owner'), `${process.pid} someone-else`)
