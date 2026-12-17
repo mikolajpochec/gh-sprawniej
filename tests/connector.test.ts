@@ -1,19 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { allow, type Pass } from '../rules.ts'
-import { CODE_LASTS, EXPIRES, Pairings, type State } from '../pairings.ts'
+import { CODE_LASTS, EXPIRES, Pairings } from '../pairings.ts'
 import { fileStore } from '../store.ts'
 import { opened, opener, tidyOpened } from '../open.ts'
-import { CONNECTOR_HEADER, DEFAULT_PORT, helloMac, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
+import { CONNECTOR_HEADER, helloMac, keyId, openAnswer, openRequest, PROOF_HEADER, readTag, SEALED_PATH, sealAnswer, sealRequest, sessionKey, sizeTag, WINDOW } from '../protocol.ts'
 import { connector, type Gh } from '../server.ts'
+import { useFakeWorld, APP, SHA, fake, github, local, pairings, mem, seen, paired, world, restart, hello, bootOf, sealedTo, call, ana, refusedAs, writes, memory } from './harness.ts'
 
-const APP = 'https://mikolajpochec.github.io'
-const r = { owner: 'acme', repo: 'workspace-sprawniej-web' }
+useFakeWorld()
+
 const base = '/repos/acme/workspace-sprawniej-web'
-const SHA = 'a'.repeat(40)
-const TREE = 'f'.repeat(40)
 const json = (v: unknown) => JSON.stringify(v)
 const pass = (method: string, path: string, body?: unknown) => allow(method, path, body === undefined ? undefined : typeof body === 'string' ? body : json(body))
 const passed = pass
@@ -312,18 +311,6 @@ describe('allow: only what Sprawniej asks GitHub, only for workspaces', () => {
   })
 })
 
-function memory(): { load: () => State; save: (s: State) => void; saves: number; state: State } {
-  const m = {
-    state: { browsers: [] } as State,
-    saves: 0,
-    load: () => structuredClone(m.state),
-    save: (s: State) => {
-      m.saves++
-      m.state = structuredClone(s)
-    },
-  }
-  return m
-}
 
 describe('Pairings', () => {
   test('the program that made a code can tell when it was used, ended or replaced', () => {
@@ -660,138 +647,6 @@ describe('opening the connect link', () => {
   })
 })
 
-/** GitHub and the connector on real ports, gh made up */
-let github: ReturnType<typeof Bun.serve>
-let local: ReturnType<typeof Bun.serve>
-let pairings: Pairings
-let mem: ReturnType<typeof memory>
-let seen: { method: string; path: string; auth: string | null; body: string; headers: Headers }[]
-let answer: (req: Request) => Response
-let tokens: Record<string, string>
-let paired: string[]
-const world = {
-  notWorkspace: new Set<string>(),
-  empty: new Set<string>(),
-  dirty: new Map<string, string>(),
-  truncated: new Set<string>(),
-  /** where a workspace's branch is now (repo → commit) */
-  heads: new Map<string, string>(),
-  /** a commit's top folder, as GitHub lists it (default: one entry, named by `dirty`) */
-  tops: new Map<string, { path: string; type: string; mode: string; sha: string }[]>(),
-  /** a commit's parent (default: none) */
-  parents: new Map<string, string>(),
-}
-
-/** what GitHub says when the connector checks a request first */
-function checks(req: Request): Response | undefined {
-  const p = new URL(req.url).pathname
-  const no = (status = 404) => Response.json({ message: status === 409 ? 'Git Repository is empty.' : 'Not Found' }, { status })
-  let m: RegExpExecArray | null
-  if (req.method !== 'GET') return undefined
-  if ((m = /^\/repos\/([^/]+\/[^/]+)\/contents\/sprawniej\.json$/.exec(p))) return world.notWorkspace.has(m[1]) || world.empty.has(m[1]) ? no() : Response.json({ type: 'file' })
-  if ((m = /^\/repos\/([^/]+\/[^/]+)\/commits$/.exec(p))) return world.empty.has(m[1]) ? no(409) : Response.json([{ sha: SHA }])
-  // a commit's tree has the commit's own sha here, so a "dirty" commit has a dirty tree
-  if ((m = /\/git\/commits\/([0-9a-f]{40})$/.exec(p))) return Response.json({ sha: m[1], tree: { sha: m[1] }, parents: world.parents.has(m[1]) ? [{ sha: world.parents.get(m[1]) }] : [] })
-  if ((m = /^\/repos\/([^/]+\/[^/]+)\/git\/ref\/heads\/.+$/.exec(p)) && world.heads.has(m[1])) return Response.json({ object: { sha: world.heads.get(m[1]) } })
-  if ((m = /\/git\/trees\/([0-9a-f]{40})$/.exec(p)))
-    return Response.json({ tree: world.tops.get(m[1]) ?? [{ path: world.dirty.get(m[1]) ?? 'sprawniej.json', type: 'tree', mode: '040000', sha: m[1] }], truncated: world.truncated.has(m[1]) })
-  return undefined
-}
-
-beforeEach(() => {
-  seen = []
-  paired = []
-  tokens = { ana: 'gho_ana', ben: 'gho_ben' }
-  world.notWorkspace.clear()
-  world.empty.clear()
-  world.dirty.clear()
-  world.truncated.clear()
-  world.heads.clear()
-  world.tops.clear()
-  world.parents.clear()
-  answer = () => Response.json({ login: 'ana', id: 1, name: 'Ana', avatar_url: 'x' }, { headers: { ETag: 'W/"1"', 'X-OAuth-Scopes': 'repo, read:org', 'Set-Cookie': 'a=b' } })
-  github = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    fetch: async (req) => {
-      const u = new URL(req.url)
-      seen.push({ method: req.method, path: u.pathname + u.search, auth: req.headers.get('authorization'), body: await req.clone().text(), headers: req.headers })
-      return checks(req) ?? answer(req)
-    },
-  })
-  pairings = new Pairings((mem = memory()))
-  const gh: Gh = {
-    login: async () => 'ana',
-    token: async (login) => {
-      if (!tokens[login]) throw new Error('signed out')
-      return tokens[login]
-    },
-  }
-  local = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req) => handler(req) })
-  restart = () => {
-    handler = connector({ port: local.port!, origins: [APP], pairings, gh, upstream: `http://127.0.0.1:${github.port}`, onPair: (login) => paired.push(login) })
-    // it has the port now (main.ts says so once listening works)
-    handler.started()
-  }
-  restart()
-})
-let handler: ReturnType<typeof connector>
-/** the connector stops and starts again, as after Ctrl+C and `gh sprawniej` */
-let restart: () => void
-afterEach(() => {
-  void github.stop(true)
-  void local.stop(true)
-})
-
-interface Call {
-  method?: string
-  body?: string
-  /** headers for GitHub, sealed with the request */
-  headers?: Record<string, string>
-  /** the outside of the request: Origin, Host */
-  outer?: Record<string, string>
-  /** seal it with this pairing secret (none: sent as it is, as a stranger or an old page would) */
-  secret?: string
-  at?: number
-  nonce?: string
-  /** seal it for this start of the connector (default: ask it with a hello) */
-  boot?: string
-  /** change one byte of it on the way */
-  tamper?: boolean
-}
-/** the connector's hello: which start it is, signed with the pairing's secret */
-async function hello(secret: string, nonce = 'hello-nonce') {
-  const res = await fetch(`http://127.0.0.1:${local.port}/hello`, { method: 'POST', headers: { Origin: APP, [CONNECTOR_HEADER]: `${await keyId(secret)}.${nonce}` } })
-  return { res, nonce }
-}
-async function bootOf(secret: string) {
-  const { res, nonce } = await hello(secret)
-  const { boot } = (await res.json()) as { boot: string }
-  expect(res.headers.get(PROOF_HEADER)).toBe(await helloMac(secret, nonce, boot))
-  return boot
-}
-const sealedTo = (body: Uint8Array, header: string, outer: Record<string, string> = {}) =>
-  fetch(`http://127.0.0.1:${local.port}${SEALED_PATH}`, { method: 'POST', headers: { Origin: APP, 'Content-Type': 'application/octet-stream', [CONNECTOR_HEADER]: header, ...outer }, body })
-/** `res`: the connector's answer, opened when it was sealed (`sealed`); `outer`: what went over the wire */
-async function call(path: string, c: Call = {}) {
-  const method = c.method ?? 'GET'
-  if (!c.secret) {
-    const res = await fetch(`http://127.0.0.1:${local.port}${path}`, { method, headers: { Origin: APP, ...c.outer, ...c.headers }, body: c.body })
-    return { res, sealed: false, outer: res }
-  }
-  const boot = c.boot ?? (await bootOf(c.secret).catch(() => 'unknown'))
-  const s = await sealRequest(c.secret, boot, { method, path, body: c.body, headers: c.headers }, c.at, c.nonce)
-  const body = s.body.slice()
-  if (c.tamper) body[body.length - 1] ^= 1
-  const outer = await sealedTo(body, s.header, c.outer)
-  const opened = outer.ok ? await openAnswer(await sessionKey(c.secret, boot), await keyId(c.secret), s.nonce, new Uint8Array(await outer.clone().arrayBuffer())) : null
-  const res = opened ? new Response([204, 205, 304].includes(opened.status) ? null : opened.body, { status: opened.status, headers: opened.headers }) : outer
-  return { res, sealed: !!opened, outer, sent: s, boot }
-}
-const ana = () => pairings.add('ana', APP)
-const refusedAs = (res: Response) => res.headers.get(CONNECTOR_HEADER)
-const writes = () => seen.filter((s) => s.method !== 'GET')
-
 describe('connector', () => {
   test('passes a sealed request on with gh’s key, seals the answer, and never shows the key', async () => {
     const secret = ana()
@@ -826,20 +681,20 @@ describe('connector', () => {
 
   test('GitHub’s short-lived clone key never reaches the page, however deep and whatever the answer says it is', async () => {
     const secret = ana()
-    answer = () => Response.json({ full_name: 'acme/w', temp_clone_token: 'CLONE', permissions: { push: true }, parent: { temp_clone_token: 'CLONE2' } })
+    fake.answer = () => Response.json({ full_name: 'acme/w', temp_clone_token: 'CLONE', permissions: { push: true }, parent: { temp_clone_token: 'CLONE2' } })
     const body = await (await call(`/github${base}`, { secret })).res.text()
     expect(body).not.toContain('CLONE')
     expect(JSON.parse(body)).toEqual({ full_name: 'acme/w', permissions: { push: true }, parent: {} })
-    answer = () => Response.json([{ repository: { temp_clone_token: 'CLONE3' } }])
+    fake.answer = () => Response.json([{ repository: { temp_clone_token: 'CLONE3' } }])
     expect(await (await call('/github/user/repository_invitations?per_page=100', { secret })).res.text()).not.toContain('CLONE')
-    answer = () => new Response('{"temp_clone_token":"CLONE4"}', { headers: { 'Content-Type': 'text/plain' } })
+    fake.answer = () => new Response('{"temp_clone_token":"CLONE4"}', { headers: { 'Content-Type': 'text/plain' } })
     expect(await (await call(`/github${base}`, { secret })).res.text()).not.toContain('CLONE')
     // written with an escape, as JSON allows
-    answer = () => new Response('{"\\u0074emp_clone_token":"CLONE6","x":1}', { headers: { 'Content-Type': 'application/json' } })
+    fake.answer = () => new Response('{"\\u0074emp_clone_token":"CLONE6","x":1}', { headers: { 'Content-Type': 'application/json' } })
     const escaped = await (await call(`/github${base}`, { secret })).res.text()
     expect(escaped).not.toContain('CLONE')
     expect(JSON.parse(escaped)).toEqual({ x: 1 })
-    answer = () => new Response('not json "temp_clone_token" CLONE5', { headers: { 'Content-Type': 'text/plain' } })
+    fake.answer = () => new Response('not json "temp_clone_token" CLONE5', { headers: { 'Content-Type': 'text/plain' } })
     const odd = (await call(`/github${base}`, { secret })).res
     expect(odd.ok).toBe(false)
     expect(await odd.text()).not.toContain('CLONE')
@@ -848,7 +703,7 @@ describe('connector', () => {
   test('the name of the clone key in someone’s text is only text', async () => {
     const secret = ana()
     const said = { full_name: 'acme/w', description: 'We never share temp_clone_token here', nested: [{ message: 'temp_clone_token' }] }
-    answer = () => Response.json(said)
+    fake.answer = () => Response.json(said)
     const { res } = await call(`/github${base}`, { secret })
     expect(res.status).toBe(200)
     expect(await res.json()).toEqual(said)
@@ -856,7 +711,7 @@ describe('connector', () => {
 
   test('an answer with no type still reaches the page as it was', async () => {
     const secret = ana()
-    answer = () => new Response(new Uint8Array([1, 2, 3]))
+    fake.answer = () => new Response(new Uint8Array([1, 2, 3]))
     const { res, sealed } = await call(`/github${base}`, { secret })
     expect(sealed).toBe(true)
     expect(res.status).toBe(200)
@@ -1117,7 +972,7 @@ describe('connector', () => {
 
   test('GitHub sending a request somewhere else is followed only to the same thing at the workspace’s new address', async () => {
     const secret = ana()
-    answer = (req) => {
+    fake.answer = (req) => {
       const p = new URL(req.url).pathname
       if (p === `${base}/assignees`) return new Response(null, { status: 307, headers: { Location: '/repositories/7/collaborators/mallory' } })
       return Response.json([{ login: 'mallory' }])
@@ -1125,14 +980,14 @@ describe('connector', () => {
     const { res } = await call(`/github${base}/assignees?per_page=100&page=1`, { secret })
     expect(res.status).toBe(502)
     expect(seen.some((s) => s.path.includes('mallory'))).toBe(false)
-    answer = (req) => (new URL(req.url).pathname === `${base}/assignees` ? new Response(null, { status: 301, headers: { Location: '/repositories/7/assignees?per_page=100&page=1' } }) : Response.json([{ login: 'ben' }]))
+    fake.answer = (req) => (new URL(req.url).pathname === `${base}/assignees` ? new Response(null, { status: 301, headers: { Location: '/repositories/7/assignees?per_page=100&page=1' } }) : Response.json([{ login: 'ben' }]))
     expect(await (await call(`/github${base}/assignees?per_page=100&page=1`, { secret })).res.json()).toEqual([{ login: 'ben' }])
   })
 
   test('the clone key nested too deep to read is never passed on', async () => {
     const secret = ana()
     const deep = '['.repeat(20_000) + '{"\\u0074emp_clone_token":"CLONE"}' + ']'.repeat(20_000)
-    answer = () => new Response(deep, { headers: { 'Content-Type': 'application/json' } })
+    fake.answer = () => new Response(deep, { headers: { 'Content-Type': 'application/json' } })
     const { res } = await call(`/github${base}`, { secret })
     expect(await res.text()).not.toContain('CLONE')
   })
@@ -1164,17 +1019,17 @@ describe('connector', () => {
 
   test('a key gh has renewed is picked up at once', async () => {
     const secret = ana()
-    answer = (req) => (req.headers.get('authorization') === 'Bearer gho_new' ? Response.json({}) : Response.json({ message: 'Bad credentials' }, { status: 401 }))
+    fake.answer = (req) => (req.headers.get('authorization') === 'Bearer gho_new' ? Response.json({}) : Response.json({ message: 'Bad credentials' }, { status: 401 }))
     const gone = (await call('/github/user', { secret })).res
     expect(gone.status).toBe(401)
     expect(gone.headers.get(CONNECTOR_HEADER)).toBe('gh-signed-out')
-    tokens.ana = 'gho_new'
+    fake.tokens.ana = 'gho_new'
     expect((await call('/github/user', { secret })).res.status).toBe(200)
   })
 
   test('gh signed out', async () => {
     const secret = ana()
-    tokens = {}
+    fake.tokens = {}
     const { res, sealed } = await call('/github/user', { secret })
     expect(res.status).toBe(401)
     expect(res.headers.get(CONNECTOR_HEADER)).toBe('gh-signed-out')
@@ -1183,7 +1038,7 @@ describe('connector', () => {
 
   test('“nothing new” stays free, and is sealed', async () => {
     const secret = ana()
-    answer = (req) => new Response(null, { status: req.headers.get('if-none-match') === 'W/"1"' ? 304 : 500 })
+    fake.answer = (req) => new Response(null, { status: req.headers.get('if-none-match') === 'W/"1"' ? 304 : 500 })
     const { res, sealed } = await call(`/github${base}/git/ref/heads/main`, { secret, headers: { 'If-None-Match': 'W/"1"' } })
     expect(res.status).toBe(304)
     expect(sealed).toBe(true)
@@ -1193,7 +1048,7 @@ describe('connector', () => {
     const other: string[] = []
     const elsewhere = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (req) => (other.push(req.url), new Response('x')) })
     let to = '/repositories/7'
-    answer = (req) => (new URL(req.url).pathname === base ? new Response(null, { status: 301, headers: { Location: to } }) : Response.json({ full_name: 'new/home' }))
+    fake.answer = (req) => (new URL(req.url).pathname === base ? new Response(null, { status: 301, headers: { Location: to } }) : Response.json({ full_name: 'new/home' }))
     const secret = ana()
     expect(await (await call(`/github${base}`, { secret })).res.json()).toEqual({ full_name: 'new/home' })
     to = `http://127.0.0.1:${elsewhere.port}/x`
@@ -1226,8 +1081,8 @@ describe('connector', () => {
   test('forgetting everything while a browser connects leaves it out', async () => {
     let carryOn = () => {}
     const asked = new Promise<void>((done) => {
-      const before = tokens
-      tokens = new Proxy(before, {
+      const before = fake.tokens
+      fake.tokens = new Proxy(before, {
         get: (t, k) => {
           done()
           return new Promise<void>((go) => (carryOn = go)).then(() => t[k as string]) as never
@@ -1244,7 +1099,7 @@ describe('connector', () => {
   })
 
   test('connecting needs the account the link was made for to be signed in to gh', async () => {
-    tokens = {}
+    fake.tokens = {}
     const { res } = await call('/pair', { method: 'POST', body: json({ code: pairings.newCode('ana') }) })
     expect(res.status).toBe(401)
     expect(res.headers.get(CONNECTOR_HEADER)).toBe('gh-signed-out')
