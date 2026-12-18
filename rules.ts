@@ -257,9 +257,6 @@ export function allow(method: string, path: string, body?: string): Pass | null 
       checked = r.body(parsed, m) ?? undefined
       if (!checked) return null
     } else if (body) return null
-    // only repositories named as workspaces, in the address or asked about in GraphQL
-    if (r.path.startsWith('/repos/') && !isWorkspaceName(m[2])) return null
-    if (r.path === '/graphql' && !isWorkspaceName((checked!.variables as { name: unknown }).name)) return null
     return { path, ...(checked && { body: JSON.stringify(checked) }), checks: r.checks?.(m, checked) ?? [], ...(r.keep && { keep: r.keep }) }
   }
   return null

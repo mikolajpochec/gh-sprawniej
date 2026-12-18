@@ -287,29 +287,6 @@ describe('allow: only what Sprawniej asks GitHub, only for workspaces', () => {
     for (const [m, p, b] of no) expect([m, p, pass(m, p, b)]).toEqual([m, p, null])
   })
 
-  test('nothing in a repository that isn’t named as Sprawniej names workspaces passes, however it is asked', () => {
-    const other = '/repos/acme/prod'
-    const save = { message: 'm', content: 'e30=', author: { name: 'A', email: 'a@x' }, committer: { name: 'A', email: 'a@x' } }
-    const no: [string, string, unknown?][] = [
-      ['GET', other],
-      ['GET', `${other}/git/trees/${SHA}?recursive=1`],
-      ['GET', `${other}/git/ref/heads/main`],
-      ['GET', `${other}/assignees?per_page=100&page=1`],
-      ['GET', `${other}/invitations?per_page=100`],
-      ['PUT', `${other}/collaborators/ben`, { permission: 'push' }],
-      ['PUT', `${other}/contents/sprawniej.json`, save],
-      ['PATCH', `${other}/git/refs/heads/main`, { sha: SHA, force: false }],
-      // the beginning alone, or somewhere else in the name
-      ['GET', '/repos/acme/workspace-sprawniej-'],
-      ['GET', '/repos/acme/my-workspace-sprawniej-web'],
-    ]
-    for (const [m, p, b] of no) expect([m, p, pass(m, p, b)]).toEqual([m, p, null])
-    // GitHub's names don't mind capitals
-    expect(passed('GET', '/repos/acme/Workspace-Sprawniej-Web')).not.toBeNull()
-    const blobs = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { b0: object(oid: "${SHA}") { ... on Blob { text isBinary isTruncated } } } }`
-    expect(pass('POST', '/graphql', { query: blobs, variables: { owner: 'acme', name: 'prod' } })).toBeNull()
-  })
-
   test('a repository’s details are read only for a workspace, or an empty repository becoming one', () => {
     expect(passed('GET', base)?.checks).toEqual([{ kind: 'readable', repo: 'acme/workspace-sprawniej-web' }])
   })
@@ -946,6 +923,34 @@ describe('connector', () => {
     const { res } = await call(`/github${myRepos(1)}`, { secret })
     expect(res.status).toBe(502)
     expect(await res.text()).not.toContain('acme/')
+  })
+
+  test('a repository not named as Sprawniej names workspaces is never asked about, and the page is told it isn’t a workspace', async () => {
+    const secret = ana()
+    const other = '/repos/acme/prod'
+    const save = json({ message: 'm', content: 'e30=', author: { name: 'A', email: 'a@x' }, committer: { name: 'A', email: 'a@x' } })
+    const blobs = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { b0: object(oid: "${SHA}") { ... on Blob { text isBinary isTruncated } } } }`
+    const asks: [string, string, string?][] = [
+      ['GET', other],
+      ['GET', `${other}/git/trees/${SHA}?recursive=1`],
+      ['GET', `${other}/git/ref/heads/main`],
+      ['GET', `${other}/assignees?per_page=100&page=1`],
+      ['GET', `${other}/invitations?per_page=100`],
+      ['PUT', `${other}/collaborators/ben`, json({ permission: 'push' })],
+      ['PUT', `${other}/contents/sprawniej.json`, save],
+      ['PATCH', `${other}/git/refs/heads/main`, json({ sha: SHA, force: false })],
+      // the beginning alone, or somewhere else in the name
+      ['GET', '/repos/acme/workspace-sprawniej-'],
+      ['GET', '/repos/acme/my-workspace-sprawniej-web'],
+      ['POST', '/graphql', json({ query: blobs, variables: { owner: 'acme', name: 'prod' } })],
+    ]
+    for (const [method, path, body] of asks) {
+      const { res } = await call(`/github${path}`, { method, body, secret })
+      expect([method, path, res.status, refusedAs(res)]).toEqual([method, path, 403, 'not-workspace'])
+    }
+    expect(seen).toEqual([])
+    // GitHub's names don't mind capitals
+    expect((await call('/github/repos/acme/Workspace-Sprawniej-Web', { secret })).res.status).toBe(200)
   })
 
   test('only invitations to workspaces are listed, and only those are accepted', async () => {

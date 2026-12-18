@@ -183,6 +183,8 @@ export function connector(o: Options): Connector {
 
   async function check(c: Check, key: string): Promise<boolean | 'not-clean' | 'behind' | 401> {
     const get = (path: string) => asking(key)('GET', path)
+    // a repository not named as a workspace is never asked about: told apart as "not a workspace", so the page can say why
+    if ('repo' in c && !isWorkspaceName(c.repo.split('/')[1])) return false
     const empty = async (repo: string) => (await get(`/repos/${repo}/commits?per_page=1`)).status === 409
     const isWorkspace = async (repo: string) => {
       const k = repo.toLowerCase()
