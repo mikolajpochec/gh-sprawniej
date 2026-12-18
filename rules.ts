@@ -13,6 +13,8 @@ export type Check =
   | { kind: 'empty'; repo: string }
   /** a saved version with no `.github` folder at the top, which GitHub would run */
   | { kind: 'clean'; repo: string; sha: string; branch: string }
+  /** an invitation waiting for this account, to a repository named as a workspace */
+  | { kind: 'invitation'; id: number }
 
 export interface Pass {
   /** GitHub's path */
@@ -20,7 +22,15 @@ export interface Pass {
   /** the body as GitHub gets it: rebuilt from what was checked */
   body?: string
   checks: Check[]
+  /** GitHub's answer is cut down before the page gets it: only workspaces, or only invitations to them (server.ts) */
+  keep?: 'workspaces' | 'invitations'
 }
+
+/**
+ * Sprawniej names every workspace it makes `workspace-sprawniej-…` (src/features/onboarding/repoNames.ts), and the
+ * connector touches no other repository: their names don't even reach the page. GitHub's names don't mind capitals.
+ */
+export const isWorkspaceName = (name: unknown): boolean => typeof name === 'string' && /^workspace-sprawniej-./i.test(name)
 
 type Body = Record<string, unknown>
 type V = (v: unknown) => boolean
@@ -132,6 +142,7 @@ interface Route {
   /** the body it must have; no `body` = none at all */
   body?: (b: unknown, m: string[]) => Body | null
   checks?: (m: string[], b: Body | undefined) => Check[]
+  keep?: Pass['keep']
 }
 
 const repoOf = (m: string[], i = 1) => `${m[i]}/${m[i + 1]}`
@@ -152,9 +163,10 @@ const PAGE = /^[1-9]\d{0,3}$/
 const LIST: Route[] = [
   { method: 'GET', path: '/user' },
   { method: 'GET', path: `/users/${N}` },
-  { method: 'GET', path: REPO },
-  { method: 'GET', path: '/user/repos', query: { ...HUNDRED, page: PAGE, sort: /^updated$/, affiliation: /^owner,collaborator,organization_member$/ } },
-  { method: 'GET', path: '/user/(?:orgs|repository_invitations)', query: HUNDRED },
+  { method: 'GET', path: REPO, checks: readable },
+  { method: 'GET', path: '/user/repos', query: { ...HUNDRED, page: PAGE, sort: /^updated$/, affiliation: /^owner,collaborator,organization_member$/ }, keep: 'workspaces' },
+  { method: 'GET', path: '/user/orgs', query: HUNDRED },
+  { method: 'GET', path: '/user/repository_invitations', query: HUNDRED, keep: 'invitations' },
   // who has access: only for a workspace
   // also before a new workspace's first save
   { method: 'GET', path: `${REPO}/assignees`, query: { ...HUNDRED, page: PAGE }, checks: readable },
@@ -189,7 +201,7 @@ const LIST: Route[] = [
     checks: (m) => [{ kind: 'empty', repo: repoOf(m) }],
   },
 
-  { method: 'PATCH', path: '/user/repository_invitations/\\d+' },
+  { method: 'PATCH', path: '/user/repository_invitations/(\\d{1,15})', checks: (m) => [{ kind: 'invitation', id: Number(m[1]) }] },
   {
     method: 'PATCH',
     path: `${REPO}/git/refs/heads/(.+)`,
@@ -245,7 +257,10 @@ export function allow(method: string, path: string, body?: string): Pass | null 
       checked = r.body(parsed, m) ?? undefined
       if (!checked) return null
     } else if (body) return null
-    return { path, ...(checked && { body: JSON.stringify(checked) }), checks: r.checks?.(m, checked) ?? [] }
+    // only repositories named as workspaces, in the address or asked about in GraphQL
+    if (r.path.startsWith('/repos/') && !isWorkspaceName(m[2])) return null
+    if (r.path === '/graphql' && !isWorkspaceName((checked!.variables as { name: unknown }).name)) return null
+    return { path, ...(checked && { body: JSON.stringify(checked) }), checks: r.checks?.(m, checked) ?? [], ...(r.keep && { keep: r.keep }) }
   }
   return null
 }

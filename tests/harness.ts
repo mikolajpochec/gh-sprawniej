@@ -34,11 +34,39 @@ export const world = {
   tops: new Map<string, { path: string; type: string; mode: string; sha: string }[]>(),
   /** a commit's parent (default: none) */
   parents: new Map<string, string>(),
+  /** repositories GitHub doesn't know, or this account can't see */
+  missing: new Set<string>(),
+  /** GitHub can't answer which repositories are workspaces */
+  checksDown: false,
+}
+
+/** GitHub's GraphQL answer to which repositories are workspaces (`isEmpty`, and `sprawniej.json` at the top) */
+function workspaceQuestion(body: string): Response | undefined {
+  let asked: { query?: string; variables?: Record<string, string> }
+  try {
+    asked = JSON.parse(body)
+  } catch {
+    return undefined
+  }
+  if (!asked.query?.includes('HEAD:sprawniej.json') || !asked.variables) return undefined
+  if (world.checksDown) return Response.json({ message: 'Server Error' }, { status: 502 })
+  const data: Record<string, unknown> = {}
+  const errors: unknown[] = []
+  for (const k of Object.keys(asked.variables).filter((v) => v.startsWith('o'))) {
+    const i = k.slice(1)
+    const repo = `${asked.variables[k]}/${asked.variables[`n${i}`]}`
+    if (world.missing.has(repo)) {
+      data[`r${i}`] = null
+      errors.push({ type: 'NOT_FOUND', path: [`r${i}`] })
+    } else data[`r${i}`] = { isEmpty: world.empty.has(repo), object: world.empty.has(repo) || world.notWorkspace.has(repo) ? null : { __typename: 'Blob' } }
+  }
+  return Response.json(errors.length ? { data, errors } : { data })
 }
 
 /** what GitHub says when the connector checks a request first */
-export function checks(req: Request): Response | undefined {
+export function checks(req: Request, body = ''): Response | undefined {
   const p = new URL(req.url).pathname
+  if (req.method === 'POST' && p === '/graphql') return workspaceQuestion(body)
   const no = (status = 404) => Response.json({ message: status === 409 ? 'Git Repository is empty.' : 'Not Found' }, { status })
   let m: RegExpExecArray | null
   if (req.method !== 'GET') return undefined
@@ -64,14 +92,17 @@ beforeEach(() => {
   world.heads.clear()
   world.tops.clear()
   world.parents.clear()
+  world.missing.clear()
+  world.checksDown = false
   fake.answer = () => Response.json({ login: 'ana', id: 1, name: 'Ana', avatar_url: 'x' }, { headers: { ETag: 'W/"1"', 'X-OAuth-Scopes': 'repo, read:org', 'Set-Cookie': 'a=b' } })
   github = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch: async (req) => {
       const u = new URL(req.url)
-      seen.push({ method: req.method, path: u.pathname + u.search, auth: req.headers.get('authorization'), body: await req.clone().text(), headers: req.headers })
-      return checks(req) ?? fake.answer(req)
+      const body = await req.clone().text()
+      seen.push({ method: req.method, path: u.pathname + u.search, auth: req.headers.get('authorization'), body, headers: req.headers })
+      return checks(req, body) ?? fake.answer(req)
     },
   })
   pairings = new Pairings((mem = memory()))

@@ -12,6 +12,8 @@ import { fakeWorldEachTest, APP, SHA, fake, github, local, pairings, mem, seen, 
 fakeWorldEachTest()
 
 const base = '/repos/acme/workspace-sprawniej-web'
+const myRepos = (page: number) => `/user/repos?per_page=100&page=${page}&sort=updated&affiliation=owner,collaborator,organization_member`
+const repoInfo = (full: string) => ({ name: full.split('/')[1], full_name: full, owner: { login: full.split('/')[0] }, private: true, permissions: { push: true } })
 const json = (v: unknown) => JSON.stringify(v)
 const pass = (method: string, path: string, body?: unknown) => allow(method, path, body === undefined ? undefined : typeof body === 'string' ? body : json(body))
 const passed = pass
@@ -283,6 +285,41 @@ describe('allow: only what Sprawniej asks GitHub, only for workspaces', () => {
       ['GET', '/orgs/acme/invitations'],
     ]
     for (const [m, p, b] of no) expect([m, p, pass(m, p, b)]).toEqual([m, p, null])
+  })
+
+  test('nothing in a repository that isn’t named as Sprawniej names workspaces passes, however it is asked', () => {
+    const other = '/repos/acme/prod'
+    const save = { message: 'm', content: 'e30=', author: { name: 'A', email: 'a@x' }, committer: { name: 'A', email: 'a@x' } }
+    const no: [string, string, unknown?][] = [
+      ['GET', other],
+      ['GET', `${other}/git/trees/${SHA}?recursive=1`],
+      ['GET', `${other}/git/ref/heads/main`],
+      ['GET', `${other}/assignees?per_page=100&page=1`],
+      ['GET', `${other}/invitations?per_page=100`],
+      ['PUT', `${other}/collaborators/ben`, { permission: 'push' }],
+      ['PUT', `${other}/contents/sprawniej.json`, save],
+      ['PATCH', `${other}/git/refs/heads/main`, { sha: SHA, force: false }],
+      // the beginning alone, or somewhere else in the name
+      ['GET', '/repos/acme/workspace-sprawniej-'],
+      ['GET', '/repos/acme/my-workspace-sprawniej-web'],
+    ]
+    for (const [m, p, b] of no) expect([m, p, pass(m, p, b)]).toEqual([m, p, null])
+    // GitHub's names don't mind capitals
+    expect(passed('GET', '/repos/acme/Workspace-Sprawniej-Web')).not.toBeNull()
+    const blobs = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { b0: object(oid: "${SHA}") { ... on Blob { text isBinary isTruncated } } } }`
+    expect(pass('POST', '/graphql', { query: blobs, variables: { owner: 'acme', name: 'prod' } })).toBeNull()
+  })
+
+  test('a repository’s details are read only for a workspace, or an empty repository becoming one', () => {
+    expect(passed('GET', base)?.checks).toEqual([{ kind: 'readable', repo: 'acme/workspace-sprawniej-web' }])
+  })
+
+  test('the lists of repositories and invitations are cut down to workspaces, and accepting an invitation is checked first', () => {
+    const repos = '/user/repos?per_page=100&page=1&sort=updated&affiliation=owner,collaborator,organization_member'
+    expect(passed('GET', repos)?.keep).toBe('workspaces')
+    expect(passed('GET', '/user/repository_invitations?per_page=100')?.keep).toBe('invitations')
+    expect(passed('GET', '/user/orgs?per_page=100')?.keep).toBeUndefined()
+    expect(passed('PATCH', '/user/repository_invitations/42')?.checks).toEqual([{ kind: 'invitation', id: 42 }])
   })
 
   test('GraphQL: only the questions Sprawniej asks, about a workspace', () => {
@@ -685,7 +722,7 @@ describe('connector', () => {
     const body = await (await call(`/github${base}`, { secret })).res.text()
     expect(body).not.toContain('CLONE')
     expect(JSON.parse(body)).toEqual({ full_name: 'acme/w', permissions: { push: true }, parent: {} })
-    fake.answer = () => Response.json([{ repository: { temp_clone_token: 'CLONE3' } }])
+    fake.answer = () => Response.json([{ id: 1, repository: { name: 'workspace-sprawniej-web', temp_clone_token: 'CLONE3' } }])
     expect(await (await call('/github/user/repository_invitations?per_page=100', { secret })).res.text()).not.toContain('CLONE')
     fake.answer = () => new Response('{"temp_clone_token":"CLONE4"}', { headers: { 'Content-Type': 'text/plain' } })
     expect(await (await call(`/github${base}`, { secret })).res.text()).not.toContain('CLONE')
@@ -869,11 +906,73 @@ describe('connector', () => {
     expect(seen).toHaveLength(0)
   })
 
+  test('the list of repositories has only workspaces, and empty repositories named as one: no other name reaches the page', async () => {
+    const secret = ana()
+    world.notWorkspace.add('acme/workspace-sprawniej-old')
+    world.empty.add('acme/workspace-sprawniej-new')
+    world.missing.add('acme/workspace-sprawniej-gone')
+    const listed = ['acme/prod', 'ana/secret-plans', 'acme/workspace-sprawniej-web', 'acme/workspace-sprawniej-old', 'acme/workspace-sprawniej-new', 'acme/Workspace-Sprawniej-Caps', 'acme/workspace-sprawniej-gone']
+    fake.answer = (req) => (new URL(req.url).pathname === '/user/repos' ? Response.json(listed.map((r) => repoInfo(r))) : new Response(null, { status: 500 }))
+    const { res } = await call(`/github${myRepos(1)}`, { secret })
+    expect(res.status).toBe(200)
+    const said = await res.text()
+    expect((JSON.parse(said) as { full_name: string }[]).map((r) => r.full_name)).toEqual(['acme/workspace-sprawniej-web', 'acme/workspace-sprawniej-new', 'acme/Workspace-Sprawniej-Caps'])
+    for (const hidden of ['prod', 'secret-plans', 'sprawniej-old', 'sprawniej-gone']) expect([hidden, said.includes(hidden)]).toEqual([hidden, false])
+    // asked of GitHub in one go, and only about the ones named as workspaces
+    const asked = seen.filter((s) => s.path === '/graphql')
+    expect(asked).toHaveLength(1)
+    expect(asked[0].body).not.toContain('secret-plans')
+  })
+
+  test('every page of repositories is read at once, so a workspace further down is found too', async () => {
+    const secret = ana()
+    fake.answer = (req) => {
+      const page = new URL(req.url).searchParams.get('page')
+      if (page === '1') return Response.json(Array.from({ length: 100 }, (_, i) => repoInfo(`acme/other-${i}`)))
+      return Response.json(page === '2' ? [repoInfo('acme/workspace-sprawniej-late')] : [])
+    }
+    const first = (await (await call(`/github${myRepos(1)}`, { secret })).res.json()) as { full_name: string }[]
+    expect(first.map((r) => r.full_name)).toEqual(['acme/workspace-sprawniej-late'])
+    // a short page is the last one
+    expect(seen.filter((s) => s.path.startsWith('/user/repos'))).toHaveLength(2)
+    // everything came with the first page
+    expect(await (await call(`/github${myRepos(2)}`, { secret })).res.json()).toEqual([])
+  })
+
+  test('when GitHub can’t say which repositories are workspaces, none are listed', async () => {
+    const secret = ana()
+    world.checksDown = true
+    fake.answer = () => Response.json([repoInfo('acme/workspace-sprawniej-web'), repoInfo('acme/prod')])
+    const { res } = await call(`/github${myRepos(1)}`, { secret })
+    expect(res.status).toBe(502)
+    expect(await res.text()).not.toContain('acme/')
+  })
+
+  test('only invitations to workspaces are listed, and only those are accepted', async () => {
+    const secret = ana()
+    const invitation = (id: number, repo: string) => ({ id, repository: repoInfo(repo), inviter: { login: 'ben' } })
+    const waiting = [invitation(1, 'acme/workspace-sprawniej-web'), invitation(2, 'acme/prod')]
+    fake.answer = (req) => {
+      const p = new URL(req.url).pathname
+      if (req.method === 'GET' && p === '/user/repository_invitations') return Response.json(waiting)
+      return req.method === 'PATCH' ? new Response(null, { status: 204 }) : new Response(null, { status: 500 })
+    }
+    const listed = await (await call('/github/user/repository_invitations?per_page=100', { secret })).res.text()
+    expect((JSON.parse(listed) as { id: number }[]).map((i) => i.id)).toEqual([1])
+    expect(listed).not.toContain('prod')
+    expect((await call('/github/user/repository_invitations/1', { method: 'PATCH', secret })).res.status).toBe(204)
+    for (const id of [2, 3]) {
+      const { res } = await call(`/github/user/repository_invitations/${id}`, { method: 'PATCH', secret })
+      expect([id, res.status, refusedAs(res)]).toEqual([id, 403, 'not-workspace'])
+    }
+    expect(writes().map((w) => w.path)).toEqual(['/user/repository_invitations/1'])
+  })
+
   test('writes only to workspaces', async () => {
     const secret = ana()
-    world.notWorkspace.add('acme/prod')
+    world.notWorkspace.add('acme/workspace-sprawniej-prod')
     const body = json({ permission: 'push' })
-    const { res } = await call('/github/repos/acme/prod/collaborators/mallory', { method: 'PUT', body, secret })
+    const { res } = await call('/github/repos/acme/workspace-sprawniej-prod/collaborators/mallory', { method: 'PUT', body, secret })
     expect(res.status).toBe(403)
     // said apart from a request the connector never passes on, so the page can say why
     expect(refusedAs(res)).toBe('not-workspace')
@@ -885,9 +984,9 @@ describe('connector', () => {
   test('the first file only goes into an empty repository', async () => {
     const secret = ana()
     const body = json({ message: 'm', content: 'e30=', author: { name: 'A', email: 'a@x' }, committer: { name: 'A', email: 'a@x' } })
-    expect((await call('/github/repos/acme/prod/contents/sprawniej.json', { method: 'PUT', body, secret })).res.status).toBe(403)
-    world.empty.add('acme/new')
-    expect((await call('/github/repos/acme/new/contents/sprawniej.json', { method: 'PUT', body, secret })).res.status).toBe(200)
+    expect((await call('/github/repos/acme/workspace-sprawniej-prod/contents/sprawniej.json', { method: 'PUT', body, secret })).res.status).toBe(403)
+    world.empty.add('acme/workspace-sprawniej-new')
+    expect((await call('/github/repos/acme/workspace-sprawniej-new/contents/sprawniej.json', { method: 'PUT', body, secret })).res.status).toBe(200)
     expect(writes()).toHaveLength(1)
   })
 

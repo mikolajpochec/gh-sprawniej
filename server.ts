@@ -1,7 +1,7 @@
 /** The connector's answers to the Sprawniej page: who may ask, and passing requests on to GitHub with gh's key. */
 import type { Pairings } from './pairings.ts'
 import { ANSWER_HEADERS, CONNECTOR_HEADER, helloMac, OLDEST_PAGE, PROTOCOL, PROTOCOL_HEADER, readProtocol, keyId, newNonce, openRequest, PROOF_HEADER, readTag, sameMac, SEALED_PATH, sealAnswer, SENT_HEADERS, sessionKey, sizeTag, WINDOW } from './protocol.ts'
-import { allow, OURS, reserved, type Check } from './rules.ts'
+import { allow, isWorkspaceName, OURS, reserved, type Check, type Pass } from './rules.ts'
 
 export interface Gh {
   /** the account gh uses now; throws when gh is signed out */
@@ -30,6 +30,10 @@ const SMALL = 4096
 const TIMEOUT = 60_000
 /** a workspace stays known for this long, so a save doesn't ask GitHub again */
 const KNOWN = 10 * 60_000
+/** the most pages of repositories read for one list (100 each) */
+const PAGES = 10
+/** repositories asked about in one GraphQL question */
+const BATCH = 50
 
 type Refusal = 'not-paired' | 'hello' | 'page-too-old' | 'gh-signed-out' | 'refused' | 'not-workspace' | 'not-clean' | 'unreachable'
 const STATUS: Record<Refusal, number> = { 'not-paired': 401, hello: 409, 'page-too-old': 426, 'gh-signed-out': 401, refused: 403, 'not-workspace': 403, 'not-clean': 403, unreachable: 502 }
@@ -111,12 +115,74 @@ export function connector(o: Options): Connector {
    * true = fine, false = not a workspace, 'not-clean' = would change files that aren't Sprawniej's, 'behind' = made
    * before the branch moved on (GitHub would refuse it too), 401 = GitHub doesn't take the key
    */
-  async function check(c: Check, key: string): Promise<boolean | 'not-clean' | 'behind' | 401> {
-    const get = async (path: string) => {
-      const res = await github(key, 'GET', path)
-      if (res.status === 401) throw 401
-      return res
+  /** GitHub, for the connector's own questions: GitHub not taking the key is thrown as 401 */
+  const asking = (key: string) => async (method: string, path: string, body?: string) => {
+    const res = await github(key, method, path, body)
+    if (res.status === 401) throw 401
+    return res
+  }
+
+  /** which of these repositories (owner/name) are workspaces, or empty (a workspace not saved yet), in a few GraphQL questions */
+  async function workspacesAmong(repos: string[], key: string): Promise<Set<string>> {
+    const ask = asking(key)
+    const found = new Set(repos.filter((r) => (workspaces.get(r.toLowerCase()) ?? 0) > Date.now()))
+    const unknown = repos.filter((r) => !found.has(r))
+    for (let at = 0; at < unknown.length; at += BATCH) {
+      const some = unknown.slice(at, at + BATCH)
+      const variables: Record<string, string> = {}
+      some.forEach((r, i) => ([variables[`o${i}`], variables[`n${i}`]] = r.split('/')))
+      const query = `query(${some.map((_, i) => `$o${i}: String!, $n${i}: String!`).join(', ')}) { ${some
+        .map((_, i) => `r${i}: repository(owner: $o${i}, name: $n${i}) { isEmpty object(expression: "HEAD:sprawniej.json") { __typename } }`)
+        .join(' ')} }`
+      const res = await ask('POST', '/graphql', JSON.stringify({ query, variables }))
+      if (!res.ok) throw new Error(`GitHub answered ${res.status}`)
+      // a repository GitHub can't find comes back as null next to an error, the rest as usual
+      const data = ((await res.json()) as { data?: Record<string, { isEmpty?: boolean; object?: { __typename?: string } | null } | null> }).data
+      if (!data) throw new Error('GitHub didn’t say')
+      some.forEach((r, i) => {
+        const said = data[`r${i}`]
+        if (said?.object?.__typename === 'Blob') {
+          found.add(r)
+          workspaces.set(r.toLowerCase(), Date.now() + KNOWN)
+        } else if (said?.isEmpty === true) found.add(r)
+      })
     }
+    return found
+  }
+
+  /** GitHub's list, cut down to what the page may see (`Pass.keep`); anything unexpected is thrown */
+  async function kept(keep: NonNullable<Pass['keep']>, res: Response, path: string, key: string): Promise<Response> {
+    if (!res.ok) return res
+    const list = (await res.json()) as unknown
+    if (!Array.isArray(list)) throw new Error('not a list')
+    type Item = { name?: unknown; owner?: { login?: unknown }; repository?: { name?: unknown } }
+    const answer = (items: unknown[]) => {
+      // the version GitHub gave is of the whole list, so it can't be asked about again
+      const headers = new Headers(res.headers)
+      headers.delete('etag')
+      headers.delete('content-length')
+      return new Response(JSON.stringify(items), { status: res.status, headers })
+    }
+    if (keep === 'invitations') return answer(list.filter((i: Item) => isWorkspaceName(i?.repository?.name)))
+    // the page stops at a list shorter than a page: everything comes with the first page, the next ones are empty
+    if (!/[?&]page=1(?:&|$)/.test(path)) return answer([])
+    const all: Item[] = [...list]
+    for (let page = 2, last = list.length; last === 100 && page <= PAGES; page++) {
+      const more = await asking(key)('GET', path.replace(/([?&])page=1(?=&|$)/, `$1page=${page}`))
+      if (!more.ok) throw new Error(`GitHub answered ${more.status}`)
+      const next = (await more.json()) as unknown
+      if (!Array.isArray(next)) throw new Error('not a list')
+      all.push(...next)
+      last = next.length
+    }
+    const named = all.filter((r) => isWorkspaceName(r?.name) && typeof r?.owner?.login === 'string')
+    const fullName = (r: Item) => `${r.owner!.login as string}/${r.name as string}`
+    const ok = await workspacesAmong(named.map(fullName), key)
+    return answer(named.filter((r) => ok.has(fullName(r))))
+  }
+
+  async function check(c: Check, key: string): Promise<boolean | 'not-clean' | 'behind' | 401> {
+    const get = (path: string) => asking(key)('GET', path)
     const empty = async (repo: string) => (await get(`/repos/${repo}/commits?per_page=1`)).status === 409
     const isWorkspace = async (repo: string) => {
       const k = repo.toLowerCase()
@@ -134,6 +200,13 @@ export function connector(o: Options): Connector {
           return (await isWorkspace(c.repo)) || (await empty(c.repo))
         case 'empty':
           return await empty(c.repo)
+        case 'invitation': {
+          // the connector reads the invitations itself: the page's word for where one leads isn't taken
+          const res = await get('/user/repository_invitations?per_page=100')
+          const waiting = res.ok ? ((await res.json()) as unknown) : null
+          const it = Array.isArray(waiting) ? (waiting as { id?: unknown; repository?: { name?: unknown } }[]).find((i) => i?.id === c.id) : undefined
+          return isWorkspaceName(it?.repository?.name)
+        }
         case 'clean': {
           let parent: string | undefined
           /** a version's top folder, listed in full, or null */
@@ -265,7 +338,14 @@ export function connector(o: Options): Connector {
         const ok = await check(c, key)
         if (ok !== true) return ok
       }
-      return github(key, asked.method, verdict.path, verdict.body, asked.headers)
+      const res = await github(key, asked.method, verdict.path, verdict.body, asked.headers)
+      if (!verdict.keep || res.status === 401) return res
+      try {
+        return await kept(verdict.keep, res, verdict.path, key)
+      } catch (e) {
+        if (e === 401) return 401
+        throw e
+      }
     }
     const signedOut = () => no('gh-signed-out', `GitHub doesn’t accept the GitHub CLI’s sign-in for @${who.login} any more.`)
 
